@@ -51,6 +51,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 });
 
+reportReady();
+
 // ============================================================
 // Find mail items
 // ============================================================

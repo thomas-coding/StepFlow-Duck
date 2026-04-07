@@ -420,6 +420,21 @@ header {
   gap: 10px;
 }
 
+.proxy-remember-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -2px 0 0 56px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.proxy-remember-row input {
+  margin: 0;
+  accent-color: var(--blue);
+}
+
 .proxy-actions {
   display: flex;
   gap: 6px;

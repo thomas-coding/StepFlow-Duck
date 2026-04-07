@@ -16,6 +16,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return true; // async response
 });
 
+reportReady();
+
 async function generateDuckEmail() {
   const BTN_SELECTOR = 'button.AutofillSettingsPanel__GeneratorButton';
   const INPUT_SELECTOR = 'input.AutofillSettingsPanel__PrivateDuckAddressValue';

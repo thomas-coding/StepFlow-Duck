@@ -32,6 +32,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 });
 
+if (isTopFrame) {
+  reportReady();
+}
+
 // ============================================================
 // Get all current mail IDs from the list
 // ============================================================

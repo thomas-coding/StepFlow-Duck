@@ -1,1 +1,4 @@
 .claude/
+sidepanel-runtime.log
+scripts/__pycache__/
+*.pyc

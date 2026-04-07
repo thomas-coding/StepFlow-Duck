@@ -20,6 +20,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 });
 
+reportReady();
+
 async function handleCommand(message) {
   switch (message.type) {
     case 'EXECUTE_STEP':
@@ -74,52 +76,395 @@ async function step2_clickRegister() {
 // Step 3: Fill Email & Password
 // ============================================================
 
+const SIGNUP_EMAIL_SELECTOR = 'input[type="email"], input[name="email"], input[name="username"], input[id*="email"], input[placeholder*="email"], input[placeholder*="Email"]';
+const SIGNUP_PASSWORD_SELECTOR = 'input[type="password"]';
+const STEP3_MAX_OOPS_RECOVERY_ATTEMPTS = 5;
+const STEP3_RECOVERY_WAIT_BASE_MS = 12000;
+const STEP3_PASSWORD_WAIT_BASE_MS = 15000;
+const STEP3_RETRY_INCREMENT_MS = 1000;
+
+function findSignupEmailInput() {
+  return document.querySelector(SIGNUP_EMAIL_SELECTOR);
+}
+
+function findSignupPasswordInput() {
+  return document.querySelector(SIGNUP_PASSWORD_SELECTOR);
+}
+
+function getCreateAccountErrorState() {
+  const bodyText = (document.body?.innerText || '').trim();
+  const heading = Array.from(document.querySelectorAll('h1, h2, [role="heading"]'))
+    .map(el => (el.textContent || '').trim())
+    .find(text => /oops|error occurred|something went wrong|出错|错误/i.test(text));
+
+  const timeoutText = /operation timed out|timed out|请求超时|超时/i.test(bodyText)
+    ? 'Operation timed out'
+    : '';
+  const tryAgainButton = Array.from(document.querySelectorAll('button, a, [role="button"]'))
+    .find(el => /try again|retry|重试/i.test((el.textContent || '').trim()));
+
+  if (!heading && !timeoutText && !tryAgainButton) {
+    return null;
+  }
+
+  return {
+    heading: heading || 'OpenAI auth error page',
+    detail: timeoutText || '',
+    tryAgainButton: tryAgainButton || null,
+  };
+}
+
+async function recoverCreateAccountErrorPage(recoveryAttempt = 1) {
+  const errorState = getCreateAccountErrorState();
+  if (!errorState) {
+    return null;
+  }
+
+  const summary = [errorState.heading, errorState.detail].filter(Boolean).join(' - ');
+  log(`Step 3: Detected OpenAI error page: ${summary}`, 'warn');
+
+  if (!errorState.tryAgainButton) {
+    return { kind: 'failed', message: summary || 'OpenAI create-account error page' };
+  }
+
+  simulateClick(errorState.tryAgainButton);
+  const extraWaitMs = Math.max(0, recoveryAttempt - 1) * STEP3_RETRY_INCREMENT_MS;
+  const waitMs = STEP3_RECOVERY_WAIT_BASE_MS + extraWaitMs;
+  log(`Step 3: Clicked "Try again", waiting ${Math.round(waitMs / 1000)}s for create-account form to recover (attempt ${recoveryAttempt}/${STEP3_MAX_OOPS_RECOVERY_ATTEMPTS})...`, 'warn');
+
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    const passwordInput = findSignupPasswordInput();
+    if (passwordInput) {
+      return { kind: 'password', element: passwordInput };
+    }
+    const emailInput = findSignupEmailInput();
+    if (emailInput) {
+      return { kind: 'email', element: emailInput };
+    }
+    await sleep(500);
+  }
+
+  return {
+    kind: 'failed',
+    message: summary || 'OpenAI create-account error page did not recover after clicking Try again',
+  };
+}
+
+async function waitForPasswordOrError(timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const passwordInput = findSignupPasswordInput();
+    if (passwordInput) {
+      return { kind: 'password', element: passwordInput };
+    }
+
+    const errorState = getCreateAccountErrorState();
+    if (errorState) {
+      return {
+        kind: 'error',
+        message: [errorState.heading, errorState.detail].filter(Boolean).join(' - '),
+      };
+    }
+
+    await sleep(500);
+  }
+
+  const lateError = getCreateAccountErrorState();
+  if (lateError) {
+    return {
+      kind: 'error',
+      message: [lateError.heading, lateError.detail].filter(Boolean).join(' - '),
+    };
+  }
+
+  return { kind: 'timeout' };
+}
+
+async function fillEmailInputValue(email, existingInput = null, options = {}) {
+  const {
+    notFoundMessage = 'Could not find email input field. URL: ',
+    reusedLog = 'Email already filled, reusing current value.',
+    filledLog = 'Email filled',
+  } = options;
+  let emailInput = existingInput;
+  if (!emailInput) {
+    try {
+      emailInput = await waitForElement(SIGNUP_EMAIL_SELECTOR, 10000);
+    } catch {
+      throw new Error(notFoundMessage + location.href);
+    }
+  }
+
+  const currentValue = String(emailInput.value || '').trim().toLowerCase();
+  if (currentValue === email.toLowerCase()) {
+    log(reusedLog);
+    return emailInput;
+  }
+
+  fillInput(emailInput, '');
+  await sleep(100);
+  await slowType(emailInput, email, 60);
+  log(filledLog);
+  await sleep(800);
+  return emailInput;
+}
+
+async function fillPasswordInputValue(passwordInput, password, filledLog) {
+  fillInput(passwordInput, '');
+  await sleep(100);
+  await slowType(passwordInput, password, 80);
+  if (filledLog) {
+    log(filledLog);
+  }
+}
+
+async function findRequiredSubmitButton(textPattern, errorMessage) {
+  const submitBtn = document.querySelector('button[type="submit"]')
+    || await waitForElementByText('button', textPattern, 5000).catch(() => null);
+  if (!submitBtn) {
+    throw new Error(`${errorMessage} URL: ${location.href}`);
+  }
+  return submitBtn;
+}
+
+function getMonthLabels(month) {
+  const monthIndex = Number(month) - 1;
+  const shortNames = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+  const longNames = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+  return {
+    numeric: [String(month), String(month).padStart(2, '0')],
+    short: shortNames[monthIndex] || '',
+    long: longNames[monthIndex] || '',
+  };
+}
+
+function findMatchingOptionValue(selectEl, expectedValues, expectedTextPatterns) {
+  const options = Array.from(selectEl.options || []);
+  for (const option of options) {
+    const value = String(option.value || '').trim().toLowerCase();
+    const text = String(option.textContent || '').trim().toLowerCase();
+    if (expectedValues.some(expected => expected && value === expected)) {
+      return option.value;
+    }
+    if (expectedTextPatterns.some(pattern => pattern.test(text))) {
+      return option.value;
+    }
+  }
+  return null;
+}
+
+function findBirthdayControlsBySelectors(selectors) {
+  return selectors.map(selector => document.querySelector(selector)).filter(Boolean);
+}
+
+function findBirthdayControlsNearHiddenInput() {
+  const hiddenBirthday = document.querySelector('input[name="birthday"]');
+  if (!hiddenBirthday) return [];
+  const root = hiddenBirthday.closest('form, fieldset, section, main, body') || document;
+  const controls = Array.from(root.querySelectorAll('select, [role="combobox"], button[aria-haspopup="listbox"]'));
+  return controls.slice(0, 3);
+}
+
+function findBirthdayControls() {
+  const labeledSelects = findBirthdayControlsBySelectors([
+    'select[name*="month" i], select[aria-label*="month" i]',
+    'select[name*="day" i], select[aria-label*="day" i]',
+    'select[name*="year" i], select[aria-label*="year" i]',
+  ]);
+  if (labeledSelects.length === 3) {
+    return { kind: 'select', controls: labeledSelects };
+  }
+
+  const fallbackSelects = Array.from(document.querySelectorAll('select'));
+  if (fallbackSelects.length >= 3) {
+    return { kind: 'select', controls: fallbackSelects.slice(0, 3) };
+  }
+
+  const labeledComboboxes = findBirthdayControlsBySelectors([
+    '[role="combobox"][aria-label*="month" i], button[aria-haspopup="listbox"][aria-label*="month" i]',
+    '[role="combobox"][aria-label*="day" i], button[aria-haspopup="listbox"][aria-label*="day" i]',
+    '[role="combobox"][aria-label*="year" i], button[aria-haspopup="listbox"][aria-label*="year" i]',
+  ]);
+  if (labeledComboboxes.length === 3) {
+    return { kind: 'combobox', controls: labeledComboboxes };
+  }
+
+  const nearbyControls = findBirthdayControlsNearHiddenInput();
+  if (nearbyControls.length >= 3) {
+    const firstTag = nearbyControls[0]?.tagName?.toLowerCase();
+    return {
+      kind: firstTag === 'select' ? 'select' : 'combobox',
+      controls: nearbyControls.slice(0, 3),
+    };
+  }
+
+  return null;
+}
+
+async function fillBirthdayWithSelects(selects, year, month, day) {
+  const [monthSelect, daySelect, yearSelect] = selects;
+  const monthLabels = getMonthLabels(month);
+  const monthValue = findMatchingOptionValue(
+    monthSelect,
+    monthLabels.numeric.map(value => value.toLowerCase()),
+    [
+      new RegExp(`^${monthLabels.short}\\b`, 'i'),
+      new RegExp(`^${monthLabels.long}\\b`, 'i'),
+    ]
+  );
+  if (monthValue == null) {
+    throw new Error(`Could not find month option for ${month} on birthday selector. URL: ${location.href}`);
+  }
+  fillSelect(monthSelect, monthValue);
+  log(`Step 5: Month set via select: ${month}`);
+  await sleep(150);
+
+  const dayValue = findMatchingOptionValue(
+    daySelect,
+    [String(day), String(day).padStart(2, '0')].map(value => value.toLowerCase()),
+    [new RegExp(`^${Number(day)}$`), new RegExp(`^${String(day).padStart(2, '0')}$`)]
+  );
+  if (dayValue == null) {
+    throw new Error(`Could not find day option for ${day} on birthday selector. URL: ${location.href}`);
+  }
+  fillSelect(daySelect, dayValue);
+  log(`Step 5: Day set via select: ${day}`);
+  await sleep(150);
+
+  const yearValue = findMatchingOptionValue(
+    yearSelect,
+    [String(year).toLowerCase()],
+    [new RegExp(`^${year}$`)]
+  );
+  if (yearValue == null) {
+    throw new Error(`Could not find year option for ${year} on birthday selector. URL: ${location.href}`);
+  }
+  fillSelect(yearSelect, yearValue);
+  log(`Step 5: Year set via select: ${year}`);
+  await sleep(150);
+}
+
+async function selectComboboxOption(control, pattern, description) {
+  simulateClick(control);
+  await sleep(200);
+  const option = await waitForElementByText('[role="option"], [role="listbox"] [id], li, button', pattern, 5000).catch(() => null);
+  if (!option) {
+    throw new Error(`Could not find ${description} option in birthday combobox. URL: ${location.href}`);
+  }
+  simulateClick(option);
+  await sleep(200);
+}
+
+async function fillBirthdayWithComboboxes(controls, year, month, day) {
+  const [monthControl, dayControl, yearControl] = controls;
+  const monthLabels = getMonthLabels(month);
+  await selectComboboxOption(
+    monthControl,
+    new RegExp(`^(${monthLabels.short}|${monthLabels.long}|${monthLabels.numeric.join('|')})\\b`, 'i'),
+    `month ${month}`
+  );
+  log(`Step 5: Month set via combobox: ${month}`);
+
+  await selectComboboxOption(dayControl, new RegExp(`^${Number(day)}$`), `day ${day}`);
+  log(`Step 5: Day set via combobox: ${day}`);
+
+  await selectComboboxOption(yearControl, new RegExp(`^${year}$`), `year ${year}`);
+  log(`Step 5: Year set via combobox: ${year}`);
+}
+
+async function setHiddenBirthdayValue(year, month, day, logLabel = 'Step 5: Hidden birthday input set') {
+  const hiddenBirthday = document.querySelector('input[name="birthday"]');
+  if (!hiddenBirthday) {
+    return false;
+  }
+  const dateStr = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  fillInput(hiddenBirthday, dateStr);
+  hiddenBirthday.dispatchEvent(new Event('input', { bubbles: true }));
+  hiddenBirthday.dispatchEvent(new Event('blur', { bubbles: true }));
+  log(`${logLabel}: ${dateStr}`);
+  return true;
+}
+
+async function waitForButtonEnabled(button, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ariaDisabled = String(button.getAttribute('aria-disabled') || '').toLowerCase() === 'true';
+    if (!button.disabled && !ariaDisabled) {
+      return true;
+    }
+    await sleep(200);
+  }
+  return false;
+}
+
 async function step3_fillEmailPassword(payload) {
   const { email } = payload;
   if (!email) throw new Error('No email provided. Paste email in Side Panel first.');
+  if (!payload.password) throw new Error('No password provided. Step 3 requires a generated password.');
 
   log(`Step 3: Filling email: ${email}`);
 
-  // Find email input
-  let emailInput = null;
-  try {
-    emailInput = await waitForElement(
-      'input[type="email"], input[name="email"], input[name="username"], input[id*="email"], input[placeholder*="email"], input[placeholder*="Email"]',
-      10000
-    );
-  } catch {
-    throw new Error('Could not find email input field on signup page. URL: ' + location.href);
-  }
+  let passwordInput = findSignupPasswordInput();
 
-  await slowType(emailInput, email, 60);
-  log('Step 3: Email filled');
-  await sleep(800);
+  for (let attempt = 1; attempt <= STEP3_MAX_OOPS_RECOVERY_ATTEMPTS && !passwordInput; attempt++) {
+    const immediateRecovery = await recoverCreateAccountErrorPage(attempt);
+    if (immediateRecovery?.kind === 'password') {
+      passwordInput = immediateRecovery.element;
+      break;
+    }
 
-  // Check if password field is on the same page
-  let passwordInput = document.querySelector('input[type="password"]');
+    const emailInput = await fillEmailInputValue(email, immediateRecovery?.kind === 'email' ? immediateRecovery.element : null, {
+      notFoundMessage: 'Could not find email input field on signup page. URL: ',
+      reusedLog: 'Step 3: Email already filled, reusing current value.',
+      filledLog: 'Step 3: Email filled',
+    });
 
-  if (!passwordInput) {
-    // Need to submit email first to get to password page
-    log('Step 3: No password field yet, submitting email first...');
+    log(`Step 3: No password field yet, submitting email first (attempt ${attempt}/${STEP3_MAX_OOPS_RECOVERY_ATTEMPTS})...`);
     const submitBtn = document.querySelector('button[type="submit"]')
       || await waitForElementByText('button', /continue|next|submit|继续|下一步/i, 5000).catch(() => null);
 
-    if (submitBtn) {
-      simulateClick(submitBtn);
-      log('Step 3: Submitted email, waiting for password field...');
-      await sleep(2000);
+    if (!submitBtn) {
+      throw new Error('Could not find Continue button after filling email. URL: ' + location.href);
     }
 
-    try {
-      passwordInput = await waitForElement('input[type="password"]', 10000);
-    } catch {
-      throw new Error('Could not find password input after submitting email. URL: ' + location.href);
+    simulateClick(submitBtn);
+    log('Step 3: Submitted email, waiting for password field...');
+    await sleep(2000);
+
+    const outcome = await waitForPasswordOrError(
+      STEP3_PASSWORD_WAIT_BASE_MS + ((attempt - 1) * STEP3_RETRY_INCREMENT_MS)
+    );
+    if (outcome.kind === 'password') {
+      passwordInput = outcome.element;
+      break;
+    }
+
+    if (outcome.kind === 'error') {
+      log(`Step 3: OpenAI create-account page returned an error after email submit: ${outcome.message}`, 'warn');
+      const recovered = await recoverCreateAccountErrorPage(attempt);
+      if (recovered?.kind === 'password') {
+        passwordInput = recovered.element;
+        break;
+      }
+      if (recovered?.kind === 'email' && attempt < STEP3_MAX_OOPS_RECOVERY_ATTEMPTS) {
+        log(`Step 3: Recovered back to email form. Retrying email submission (${attempt + 1}/${STEP3_MAX_OOPS_RECOVERY_ATTEMPTS})...`, 'warn');
+        continue;
+      }
+      throw new Error(`OpenAI create-account page returned an error: ${outcome.message}.`);
     }
   }
 
-  if (!payload.password) throw new Error('No password provided. Step 3 requires a generated password.');
-  await slowType(passwordInput, payload.password, 80);
-  log('Step 3: Password filled');
+  if (!passwordInput) {
+    throw new Error('Could not find password input after submitting email. URL: ' + location.href);
+  }
+
+  await fillPasswordInputValue(passwordInput, payload.password, 'Step 3: Password filled');
+
+  const submitBtn = await findRequiredSubmitButton(
+    /continue|sign\s*up|submit|注册|创建|create/i,
+    'Could not find final sign-up submit button after filling password.'
+  );
 
   // Report complete BEFORE submit, because submit causes page navigation
   // which kills the content script connection
@@ -129,13 +474,8 @@ async function step3_fillEmailPassword(payload) {
 
   // Submit the form (page will navigate away after this)
   await sleep(500);
-  const submitBtn = document.querySelector('button[type="submit"]')
-    || await waitForElementByText('button', /continue|sign\s*up|submit|注册|创建|create/i, 5000).catch(() => null);
-
-  if (submitBtn) {
-    simulateClick(submitBtn);
-    log('Step 3: Form submitted');
-  }
+  simulateClick(submitBtn);
+  log('Step 3: Form submitted');
 }
 
 // ============================================================
@@ -208,19 +548,18 @@ async function step6_login(payload) {
     }
 
     log('Step 6: Password field found, filling password...');
-    await slowType(passwordInput, password, 80);
-
-    await sleep(500);
-    const submitBtn = document.querySelector('button[type="submit"]')
-      || await waitForElementByText('button', /continue|log\s*in|submit|sign\s*in|登录|继续/i, 5000).catch(() => null);
+    await fillPasswordInputValue(passwordInput, password, 'Step 6: Password filled');
+    const submitBtn = await findRequiredSubmitButton(
+      /continue|log\s*in|submit|sign\s*in|登录|继续/i,
+      'Could not find login submit button on password page after filling password.'
+    );
     log('Step 6: Password filled, pausing to show result...');
     await sleep(2500);
     reportComplete(6, { needsOTP: true });
 
-    if (submitBtn) {
-      simulateClick(submitBtn);
-      log('Step 6: Submitted password, may need verification code (step 7)');
-    }
+    await sleep(500);
+    simulateClick(submitBtn);
+    log('Step 6: Submitted password, may need verification code (step 7)');
     return;
   }
 
@@ -239,9 +578,11 @@ async function step6_login(payload) {
     throw new Error('Could not find email input on login page. URL: ' + location.href);
   }
 
-  await slowType(emailInput, email, 60);
-  log('Step 6: Email filled');
-  await sleep(800);
+  await fillEmailInputValue(email, emailInput, {
+    notFoundMessage: 'Could not find email input on login page. URL: ',
+    reusedLog: 'Step 6: Email already filled, reusing current value.',
+    filledLog: 'Step 6: Email filled',
+  });
 
   // Submit email
   const submitBtn1 = document.querySelector('button[type="submit"]')
@@ -249,6 +590,8 @@ async function step6_login(payload) {
   if (submitBtn1) {
     simulateClick(submitBtn1);
     log('Step 6: Submitted email');
+  } else if (!document.querySelector('input[type="password"]')) {
+    throw new Error('Could not find Continue button on login page after filling email. URL: ' + location.href);
   }
 
   await sleep(2000);
@@ -257,19 +600,18 @@ async function step6_login(payload) {
   const passwordInput = document.querySelector('input[type="password"]');
   if (passwordInput) {
     log('Step 6: Password field found on same page, filling password...');
-    await slowType(passwordInput, password, 80);
-
-    await sleep(500);
-    const submitBtn2 = document.querySelector('button[type="submit"]')
-      || await waitForElementByText('button', /continue|log\s*in|submit|sign\s*in|登录|继续/i, 5000).catch(() => null);
+    await fillPasswordInputValue(passwordInput, password, 'Step 6: Password filled');
+    const submitBtn2 = await findRequiredSubmitButton(
+      /continue|log\s*in|submit|sign\s*in|登录|继续/i,
+      'Could not find login submit button after filling password on the combined login page.'
+    );
     log('Step 6: Credentials filled, pausing to show result...');
     await sleep(2500);
     reportComplete(6, { needsOTP: true });
 
-    if (submitBtn2) {
-      simulateClick(submitBtn2);
-      log('Step 6: Submitted password, may need verification code (step 7)');
-    }
+    await sleep(500);
+    simulateClick(submitBtn2);
+    log('Step 6: Submitted password, may need verification code (step 7)');
     return;
   }
 
@@ -479,21 +821,19 @@ async function step5_fillNameBirthday(payload) {
     log(`Step 5: Day set: ${day}`);
 
     // Also update the hidden input directly as a safety measure
-    const hiddenBirthday = document.querySelector('input[type="hidden"][name="birthday"]');
-    if (hiddenBirthday) {
-      const dateStr = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-      hiddenBirthday.value = dateStr;
-      hiddenBirthday.dispatchEvent(new Event('change', { bubbles: true }));
-      log(`Step 5: Hidden birthday input set: ${dateStr}`);
-    }
+    await setHiddenBirthdayValue(year, month, day);
   } else {
-    // Fallback: try setting hidden input directly
-    const hiddenBirthday = document.querySelector('input[name="birthday"]');
-    if (hiddenBirthday) {
-      const dateStr = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-      hiddenBirthday.value = dateStr;
-      hiddenBirthday.dispatchEvent(new Event('change', { bubbles: true }));
-      log(`Step 5: Birthday set via hidden input: ${dateStr}`);
+    const birthdayControls = findBirthdayControls();
+    if (birthdayControls?.kind === 'select') {
+      log('Step 5: Found birthday dropdown selects');
+      await fillBirthdayWithSelects(birthdayControls.controls, year, month, day);
+      await setHiddenBirthdayValue(year, month, day);
+    } else if (birthdayControls?.kind === 'combobox') {
+      log('Step 5: Found birthday combobox controls');
+      await fillBirthdayWithComboboxes(birthdayControls.controls, year, month, day);
+      await setHiddenBirthdayValue(year, month, day);
+    } else if (await setHiddenBirthdayValue(year, month, day, 'Step 5: Birthday set via hidden input')) {
+      log('Step 5: Birthday field fallback used hidden input only', 'warn');
     } else {
       log('Step 5: WARNING - Could not find birthday fields. May need to adjust selectors.', 'warn');
     }
@@ -501,16 +841,20 @@ async function step5_fillNameBirthday(payload) {
 
   // Click "完成帐户创建" button
   await sleep(500);
-  const completeBtn = document.querySelector('button[type="submit"]')
-    || await waitForElementByText('button', /完成|create|continue|finish|done|agree/i, 5000).catch(() => null);
+  const completeBtn = await findRequiredSubmitButton(
+    /完成|create|continue|finish|done|agree/i,
+    'Could not find "Finish creating account" button after filling birthday.'
+  );
+  const enabled = await waitForButtonEnabled(completeBtn, 4000);
+  if (!enabled) {
+    throw new Error('Finish creating account button stayed disabled after filling birthday. Birthday fields were not applied to the page.');
+  }
 
   // Report complete BEFORE submit (page navigates to add-phone after this)
   log('Step 5: Name & birthday filled, pausing to show result...');
   await sleep(2500);
   reportComplete(5);
 
-  if (completeBtn) {
-    simulateClick(completeBtn);
-    log('Step 5: Clicked "完成帐户创建"');
-  }
+  simulateClick(completeBtn);
+  log('Step 5: Clicked "完成帐户创建"');
 }

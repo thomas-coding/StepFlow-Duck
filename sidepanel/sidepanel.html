@@ -53,13 +53,14 @@
         <select id="select-mail-provider" class="data-select">
           <option value="163">163 Mail (mail.163.com)</option>
           <option value="qq">QQ Mail (wx.mail.qq.com)</option>
+          <option value="outlook">Outlook (REST OAuth)</option>
         </select>
       </div>
       <div class="data-row">
-        <span class="data-label">Email</span>
+        <span id="mail-input-label" class="data-label">Email</span>
         <input type="text" id="input-email" class="data-input" placeholder="请粘贴 DuckDuckGo 邮箱地址" title="DuckDuckGo 临时邮箱地址" />
       </div>
-      <div class="data-hint">从 DuckDuckGo 获取的临时邮箱，用于接收验证码</div>
+      <div id="mail-input-hint" class="data-hint">从 DuckDuckGo 获取的临时邮箱，用于接收验证码</div>
       <div class="data-row">
         <span class="data-label">OAuth</span>
         <span id="display-oauth-url" class="data-value mono truncate">Waiting...</span>
@@ -75,7 +76,7 @@
     </div>
     <div id="auto-continue-bar" class="auto-continue-bar" style="display:none;">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-      <span class="auto-hint">Paste email above, then continue</span>
+      <span id="mail-auto-hint" class="auto-hint">Paste email above, then continue</span>
       <button id="btn-auto-continue" class="btn btn-primary btn-sm">Continue</button>
     </div>
     <div id="failure-intervention-bar" class="failure-intervention-bar" style="display:none;">
@@ -121,6 +122,10 @@
         <span class="data-label">Pass</span>
         <input type="password" id="input-proxy-password" class="data-input" placeholder="可选" title="代理密码" />
       </div>
+      <label class="proxy-remember-row" for="input-proxy-remember">
+        <input type="checkbox" id="input-proxy-remember" />
+        <span>Remember Pass</span>
+      </label>
       <div class="proxy-actions">
         <button id="btn-apply-proxy" class="btn btn-primary btn-sm" title="应用当前代理配置">Apply</button>
         <button id="btn-clear-proxy" class="btn btn-outline btn-sm" title="清除扩展设置的代理覆盖">Browser Default</button>

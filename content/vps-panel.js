@@ -38,6 +38,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 });
 
+reportReady();
+
 async function handleStep(step, payload) {
   switch (step) {
     case 1: return await step1_getOAuthLink();

@@ -1,8 +1,12 @@
 // background.js — Service Worker: orchestration, state, tab management, message routing
 
-importScripts('data/names.js');
+importScripts('data/names.js', 'lib/outlook-utils.js', 'lib/proxy-runtime.js', 'lib/proxy-health.js', 'lib/message-channel-utils.js');
 
 const LOG_PREFIX = '[MultiPage:bg]';
+const OutlookUtils = globalThis.StepFlowOutlookUtils;
+const ProxyRuntime = globalThis.StepFlowProxyRuntime;
+const ProxyHealth = globalThis.StepFlowProxyHealth;
+const MessageChannelUtils = globalThis.StepFlowMessageChannelUtils;
 
 // ============================================================
 // State Management (chrome.storage.session)
@@ -16,21 +20,42 @@ const DEFAULT_STATE = {
   },
   oauthUrl: null,
   email: null,
+  mailInput: '',
   password: null,
   accounts: [], // { email, password, createdAt }
   lastEmailTimestamp: null,
   localhostUrl: null,
   flowStartTime: null,
+  registrationProxyPrepared: false,
+  accountSaved: false,
   incognitoWindowId: null,
   tabRegistry: {},
   logs: [],
   vpsUrl: '',
-  mailProvider: '163', // 'qq' or '163'
+  mailProvider: '163', // 'qq', '163', or 'outlook'
+  outlookMailbox: null,
 };
+
+const BASIC_EMAIL_REGEX = OutlookUtils.EMAIL_REGEX;
+const OUTLOOK_REST_TOKEN_URL = 'https://login.live.com/oauth20_token.srf';
+const OUTLOOK_GRAPH_TOKEN_URL = 'https://login.microsoftonline.com/common/oauth2/v2.0/token';
+const OUTLOOK_GRAPH_SCOPE = 'https://graph.microsoft.com/.default';
+const OUTLOOK_REST_API_BASE = 'https://outlook.office.com/api/v2.0';
+const OUTLOOK_REST_FOLDERS = ['Inbox', 'JunkEmail', 'DeletedItems', 'Archive', 'Clutter'];
+const OUTLOOK_GRAPH_API_BASE = 'https://graph.microsoft.com/v1.0';
+const OUTLOOK_GRAPH_FOLDERS = ['inbox', 'junkemail', 'deleteditems', 'archive', 'clutter'];
+const OUTLOOK_TOKEN_REFRESH_BUFFER_MS = 120000;
+const OUTLOOK_EMAIL_SKEW_MS = 5000;
+const outlookTokenCache = new Map();
+const LOCAL_LOG_SINK_URL = 'http://127.0.0.1:1457/log';
+const LOCAL_OUTLOOK_HELPER_URL = 'http://127.0.0.1:1458/outlook/poll';
 
 const PROXY_SETTINGS_KEY = 'proxySettings';
 const PROXY_RUNTIME_KEY = 'proxyRuntime';
+const PROXY_ACTIVE_SETTINGS_KEY = 'proxyActiveSettings';
 const PROXY_AUTH_SESSION_KEY = 'proxyAuthSession';
+const PROXY_TEMPLATE_AUTH_SESSION_KEY = 'proxyTemplateAuthSession';
+const PROXY_PERSISTENT_AUTH_KEY = 'proxyPersistentAuth';
 const DEFAULT_PROXY_BYPASS_LIST = ['<local>', 'localhost', '127.0.0.1', '[::1]'];
 const DEFAULT_PROXY_SETTINGS = {
   enabled: false,
@@ -38,6 +63,7 @@ const DEFAULT_PROXY_SETTINGS = {
   host: '',
   port: '',
   username: '',
+  rememberPassword: false,
   bypassList: DEFAULT_PROXY_BYPASS_LIST.join(', '),
 };
 const DEFAULT_PROXY_RUNTIME = {
@@ -51,8 +77,18 @@ const DEFAULT_PROXY_RUNTIME = {
   responseTimeMs: null,
   updatedAt: null,
   lastError: '',
+  lastErrorAt: null,
+  lastProxyError: '',
+  lastProxyErrorAt: null,
+  activeSessionId: '',
+  activeProxyUsername: '',
+  lastPrepareAttempts: 0,
+  lastPrepareForcedReuse: false,
+  lastRegistrationPublicIp: '',
 };
 const proxyAuthAttempts = new Map();
+let proxyErrorRecoveryInFlight = false;
+let lastLocalLogSinkWarningAt = 0;
 
 async function getState() {
   const state = await chrome.storage.session.get(null);
@@ -64,12 +100,125 @@ async function setState(updates) {
   await chrome.storage.session.set(updates);
 }
 
+function normalizeMailProvider(provider) {
+  if (provider === 'qq' || provider === '163' || provider === 'outlook') {
+    return provider;
+  }
+  return '163';
+}
+
+function isOutlookMailProvider(provider) {
+  return normalizeMailProvider(provider) === 'outlook';
+}
+
+function parseOutlookMailboxInput(rawInput) {
+  return OutlookUtils.parseOutlookMailboxInput(rawInput);
+}
+
+function formatOutlookMailboxInput(mailbox) {
+  return OutlookUtils.formatOutlookMailboxInput(mailbox);
+}
+
+function parsePlainEmail(rawInput) {
+  const email = String(rawInput || '').trim();
+  if (!email) return '';
+  if (!BASIC_EMAIL_REGEX.test(email)) {
+    throw new Error('Email must look like name@example.com.');
+  }
+  return email;
+}
+
+async function persistMailInput(rawInput, providerOverride) {
+  const state = await getState();
+  const provider = normalizeMailProvider(providerOverride || state.mailProvider);
+  const raw = String(rawInput || '');
+  const trimmed = raw.trim();
+
+  if (!trimmed) {
+    await setState({ mailInput: '', email: null, outlookMailbox: null });
+    return { provider, email: null, cleared: true };
+  }
+
+  try {
+    if (provider === 'outlook') {
+      const mailbox = parseOutlookMailboxInput(raw);
+      await setState({
+        mailInput: raw,
+        email: mailbox.email,
+        outlookMailbox: mailbox,
+      });
+      return { provider, email: mailbox.email, outlookMailbox: mailbox };
+    }
+
+    const email = parsePlainEmail(trimmed);
+    await setState({
+      mailInput: email,
+      email,
+      outlookMailbox: null,
+    });
+    return { provider, email };
+  } catch (err) {
+    await setState({
+      mailInput: raw,
+      email: null,
+      outlookMailbox: null,
+    });
+    throw err;
+  }
+}
+
+async function hydrateMailInputForProvider(provider) {
+  const state = await getState();
+  const rawInput = state.mailInput || state.email || '';
+  if (!rawInput) {
+    await setState({ email: null, outlookMailbox: null });
+    return;
+  }
+
+  try {
+    await persistMailInput(rawInput, provider);
+  } catch (_) {
+    // Keep the raw input visible in the UI, but clear the parsed runtime fields.
+  }
+}
+
+async function getOutlookMailbox(state) {
+  if (!isOutlookMailProvider(state.mailProvider)) {
+    return null;
+  }
+
+  let mailbox = state.outlookMailbox;
+  if (!mailbox && state.mailInput) {
+    mailbox = parseOutlookMailboxInput(state.mailInput);
+    await setState({
+      email: mailbox.email,
+      outlookMailbox: mailbox,
+    });
+  }
+
+  if (!mailbox || !mailbox.email || !mailbox.clientId || !mailbox.refreshToken) {
+    throw new Error('No Outlook mailbox configured. Paste email----password----client_id----refresh_token in Side Panel first.');
+  }
+
+  return mailbox;
+}
+
 async function resetState() {
   console.log(LOG_PREFIX, 'Resetting all state');
   // Close incognito window if still open
   await closeIncognitoWindow();
   // Preserve settings and persistent data across resets
-  const prev = await chrome.storage.session.get(['seenCodes', 'tabRegistry', 'vpsUrl', 'mailProvider']);
+  const prev = await chrome.storage.session.get([
+    'seenCodes',
+    'tabRegistry',
+    'vpsUrl',
+    'mailProvider',
+    'mailInput',
+    'outlookMailbox',
+    PROXY_ACTIVE_SETTINGS_KEY,
+    PROXY_AUTH_SESSION_KEY,
+    PROXY_TEMPLATE_AUTH_SESSION_KEY,
+  ]);
   await chrome.storage.session.clear();
   await chrome.storage.session.set({
     ...DEFAULT_STATE,
@@ -77,7 +226,12 @@ async function resetState() {
     accounts: [], // accounts now live in chrome.storage.local
     tabRegistry: prev.tabRegistry || {},
     vpsUrl: prev.vpsUrl || '',
-    mailProvider: prev.mailProvider || '163',
+    mailProvider: normalizeMailProvider(prev.mailProvider),
+    mailInput: prev.mailInput || '',
+    outlookMailbox: prev.outlookMailbox || null,
+    [PROXY_ACTIVE_SETTINGS_KEY]: prev[PROXY_ACTIVE_SETTINGS_KEY] || null,
+    [PROXY_AUTH_SESSION_KEY]: prev[PROXY_AUTH_SESSION_KEY] || null,
+    [PROXY_TEMPLATE_AUTH_SESSION_KEY]: prev[PROXY_TEMPLATE_AUTH_SESSION_KEY] || null,
   });
 }
 
@@ -92,6 +246,9 @@ async function getAccounts() {
 
 async function saveAccount(account) {
   const accounts = await getAccounts();
+  if (accounts.some(item => item.email === account.email)) {
+    return accounts;
+  }
   accounts.push(account);
   await chrome.storage.local.set({ accounts });
   // Broadcast to side panel
@@ -100,6 +257,21 @@ async function saveAccount(account) {
     payload: account,
   }).catch(() => {});
   return accounts;
+}
+
+async function saveCompletedAccountIfNeeded() {
+  const state = await getState();
+  if (state.accountSaved || !state.email || !state.password) {
+    return;
+  }
+
+  await saveAccount({
+    email: state.email,
+    password: state.password,
+    createdAt: new Date().toISOString(),
+    localhostUrl: state.localhostUrl || null,
+  });
+  await setState({ accountSaved: true });
 }
 
 async function deleteAccount(index) {
@@ -113,6 +285,462 @@ async function deleteAccount(index) {
 
 async function clearAccounts() {
   await chrome.storage.local.set({ accounts: [] });
+}
+
+// ============================================================
+// Outlook Graph Mail Helpers
+// ============================================================
+
+function getOutlookTokenCacheKey(mailbox, tokenType = 'rest') {
+  return `${tokenType}::${mailbox.email.toLowerCase()}::${mailbox.clientId}`;
+}
+
+function getCachedOutlookToken(mailbox, tokenType = 'rest') {
+  const cached = outlookTokenCache.get(getOutlookTokenCacheKey(mailbox, tokenType));
+  if (!cached) return null;
+  if ((cached.expiresAt - Date.now()) <= OUTLOOK_TOKEN_REFRESH_BUFFER_MS) {
+    outlookTokenCache.delete(getOutlookTokenCacheKey(mailbox, tokenType));
+    return null;
+  }
+  return cached.accessToken;
+}
+
+async function refreshOutlookAccessToken(mailbox, tokenType = 'rest') {
+  const cachedToken = getCachedOutlookToken(mailbox, tokenType);
+  if (cachedToken) {
+    return cachedToken;
+  }
+
+  const body = new URLSearchParams({
+    client_id: mailbox.clientId,
+    refresh_token: mailbox.refreshToken,
+    grant_type: 'refresh_token',
+  });
+  if (tokenType === 'graph') {
+    body.set('scope', OUTLOOK_GRAPH_SCOPE);
+  }
+
+  const response = await fetch(tokenType === 'graph' ? OUTLOOK_GRAPH_TOKEN_URL : OUTLOOK_REST_TOKEN_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'application/json',
+    },
+    body,
+  });
+
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch (_) {
+    payload = null;
+  }
+
+  if (!response.ok) {
+    const detail = payload?.error_description || payload?.error || `HTTP ${response.status}`;
+    throw new Error(`Outlook token refresh failed: ${detail}`);
+  }
+
+  if (!payload?.access_token) {
+    throw new Error('Outlook token refresh succeeded but no access_token was returned.');
+  }
+
+  const nextToken = {
+    accessToken: payload.access_token,
+    expiresAt: Date.now() + (Number(payload.expires_in) || 3600) * 1000,
+  };
+  outlookTokenCache.set(getOutlookTokenCacheKey(mailbox, tokenType), nextToken);
+
+  if (payload.refresh_token && payload.refresh_token !== mailbox.refreshToken) {
+    mailbox.refreshToken = payload.refresh_token;
+    const state = await getState();
+    const nextMailbox = {
+      ...(state.outlookMailbox || mailbox),
+      refreshToken: payload.refresh_token,
+    };
+    if (
+      state.outlookMailbox
+      && state.outlookMailbox.email === mailbox.email
+      && state.outlookMailbox.clientId === mailbox.clientId
+    ) {
+      await setState({
+        outlookMailbox: nextMailbox,
+        mailInput: formatOutlookMailboxInput(nextMailbox),
+      });
+      chrome.runtime.sendMessage({
+        type: 'DATA_UPDATED',
+        payload: { mailInput: formatOutlookMailboxInput(nextMailbox) },
+      }).catch(() => {});
+    }
+  }
+
+  return nextToken.accessToken;
+}
+
+async function refreshOutlookRestAccessToken(mailbox) {
+  return await refreshOutlookAccessToken(mailbox, 'rest');
+}
+
+async function refreshOutlookGraphAccessToken(mailbox) {
+  return await refreshOutlookAccessToken(mailbox, 'graph');
+}
+
+function parseGraphMessageTimestamp(value) {
+  const timestamp = Date.parse(String(value || ''));
+  return Number.isFinite(timestamp) ? timestamp : 0;
+}
+
+function normalizeRestMessage(message) {
+  return {
+    apiMode: 'rest',
+    id: message.Id || '',
+    subject: message.Subject || '',
+    sender: message.From?.EmailAddress?.Address || '',
+    recipients: Array.isArray(message.ToRecipients)
+      ? message.ToRecipients
+        .map(recipient => recipient?.EmailAddress?.Address || '')
+        .filter(Boolean)
+      : [],
+    body: message.Body?.Content || '',
+    bodyPreview: message.BodyPreview || '',
+    receivedTimestamp: parseGraphMessageTimestamp(message.ReceivedDateTime),
+    isRead: Boolean(message.IsRead),
+  };
+}
+
+function normalizeGraphMessage(message) {
+  return {
+    apiMode: 'graph',
+    id: message.id || '',
+    subject: message.subject || '',
+    sender: message.from?.emailAddress?.address || '',
+    recipients: Array.isArray(message.toRecipients)
+      ? message.toRecipients
+        .map(recipient => recipient?.emailAddress?.address || '')
+        .filter(Boolean)
+      : [],
+    body: message.body?.content || '',
+    bodyPreview: message.bodyPreview || '',
+    receivedTimestamp: parseGraphMessageTimestamp(message.receivedDateTime),
+    isRead: Boolean(message.isRead),
+  };
+}
+
+async function fetchOutlookMessages(mailbox, options = {}) {
+  try {
+    return await fetchOutlookRestMessages(mailbox, options);
+  } catch (restError) {
+    try {
+      return await fetchOutlookGraphMessages(mailbox, options);
+    } catch (graphError) {
+      throw graphError.message ? new Error(`${restError.message} | Fallback Graph failed: ${graphError.message}`) : restError;
+    }
+  }
+}
+
+async function fetchOutlookRestMessages(mailbox, options = {}) {
+  const { onlyUnseen = true, count = 15 } = options;
+  const accessToken = await refreshOutlookRestAccessToken(mailbox);
+  const messages = [];
+  const seenIds = new Set();
+  let firstRestError = null;
+  let successfulFolderReads = 0;
+
+  for (const folder of OUTLOOK_REST_FOLDERS) {
+    const params = new URLSearchParams({
+      '$top': String(count),
+      '$select': 'Id,Subject,From,ToRecipients,ReceivedDateTime,IsRead,BodyPreview,Body',
+      '$orderby': 'ReceivedDateTime desc',
+    });
+    if (onlyUnseen) {
+      params.set('$filter', 'IsRead eq false');
+    }
+
+    const response = await fetch(`${OUTLOOK_REST_API_BASE}/me/MailFolders('${folder}')/Messages?${params.toString()}`, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/json',
+        'X-AnchorMailbox': mailbox.email,
+        Prefer: `outlook.body-content-type='text'`,
+      },
+    });
+
+    if (response.status === 401) {
+      outlookTokenCache.delete(getOutlookTokenCacheKey(mailbox, 'rest'));
+      throw new Error('Outlook REST API returned 401. This mailbox or client_id cannot read mail through outlook.office.com.');
+    }
+
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch (_) {
+      payload = null;
+    }
+
+    if (!response.ok) {
+      if (!firstRestError) {
+        firstRestError = new Error(
+          payload?.error?.message
+            ? `Outlook REST API ${response.status}: ${payload.error.message}`
+            : `Outlook REST API ${response.status} while reading folder ${folder}.`,
+        );
+      }
+      continue;
+    }
+
+    successfulFolderReads += 1;
+
+    for (const item of payload?.value || []) {
+      const message = normalizeRestMessage(item);
+      if (message.id && seenIds.has(message.id)) continue;
+      if (message.id) seenIds.add(message.id);
+      messages.push(message);
+    }
+  }
+
+  if (!successfulFolderReads && firstRestError) {
+    throw firstRestError;
+  }
+
+  return messages.sort((left, right) => (right.receivedTimestamp || 0) - (left.receivedTimestamp || 0));
+}
+
+async function fetchOutlookGraphMessages(mailbox, options = {}) {
+  const { onlyUnseen = true, count = 15 } = options;
+  const accessToken = await refreshOutlookGraphAccessToken(mailbox);
+  const messages = [];
+  const seenIds = new Set();
+  let firstGraphError = null;
+  let successfulFolderReads = 0;
+
+  for (const folder of OUTLOOK_GRAPH_FOLDERS) {
+    const params = new URLSearchParams({
+      '$top': String(count),
+      '$select': 'id,subject,from,toRecipients,receivedDateTime,isRead,bodyPreview,body',
+      '$orderby': 'receivedDateTime desc',
+    });
+    if (onlyUnseen) {
+      params.set('$filter', 'isRead eq false');
+    }
+
+    const response = await fetch(`${OUTLOOK_GRAPH_API_BASE}/me/mailFolders/${folder}/messages?${params.toString()}`, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/json',
+        Prefer: `outlook.body-content-type='text'`,
+      },
+    });
+
+    if (response.status === 401) {
+      outlookTokenCache.delete(getOutlookTokenCacheKey(mailbox, 'graph'));
+      throw new Error('Outlook Graph API returned 401. This mailbox or client_id cannot read mail through Microsoft Graph.');
+    }
+
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch (_) {
+      payload = null;
+    }
+
+    if (!response.ok) {
+      if (!firstGraphError) {
+        firstGraphError = new Error(
+          payload?.error?.message
+            ? `Outlook Graph API ${response.status}: ${payload.error.message}`
+            : `Outlook Graph API ${response.status} while reading folder ${folder}.`,
+        );
+      }
+      continue;
+    }
+
+    successfulFolderReads += 1;
+
+    for (const item of payload?.value || []) {
+      const message = normalizeGraphMessage(item);
+      if (message.id && seenIds.has(message.id)) continue;
+      if (message.id) seenIds.add(message.id);
+      messages.push(message);
+    }
+  }
+
+  if (!successfulFolderReads && firstGraphError) {
+    throw firstGraphError;
+  }
+
+  return messages.sort((left, right) => (right.receivedTimestamp || 0) - (left.receivedTimestamp || 0));
+}
+
+async function markOutlookMessageRead(mailbox, messageId, mode = 'rest') {
+  if (!messageId) return;
+
+  try {
+    const accessToken = mode === 'graph'
+      ? await refreshOutlookGraphAccessToken(mailbox)
+      : await refreshOutlookRestAccessToken(mailbox);
+    const baseUrl = mode === 'graph' ? OUTLOOK_GRAPH_API_BASE : OUTLOOK_REST_API_BASE;
+    const messagePath = mode === 'graph'
+      ? `/me/messages/${encodeURIComponent(messageId)}`
+      : `/me/messages('${encodeURIComponent(messageId)}')`;
+    const response = await fetch(`${baseUrl}${messagePath}`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        ...(mode === 'rest' ? { 'X-AnchorMailbox': mailbox.email } : {}),
+      },
+      body: JSON.stringify(mode === 'graph' ? { isRead: true } : { IsRead: true }),
+    });
+    if (!response.ok && mode === 'rest') {
+      throw new Error(`Outlook REST mark-read failed: HTTP ${response.status}`);
+    }
+  } catch (_) {
+    // Best-effort only; unread state does not block the registration flow.
+  }
+}
+
+function isOpenAiVerificationMessage(message) {
+  return OutlookUtils.isOpenAiVerificationMessage(message);
+}
+
+function extractOutlookVerificationCode(message) {
+  return OutlookUtils.extractOutlookVerificationCode(message);
+}
+
+function pickOutlookVerificationCandidate(messages, options = {}) {
+  return OutlookUtils.pickOutlookVerificationCandidate(messages, options);
+}
+
+function isOutlookHelperUnavailableError(err) {
+  const message = String(err?.message || err || '');
+  return message.includes('Failed to fetch')
+    || message.includes('NetworkError')
+    || message.includes('ERR_CONNECTION_REFUSED')
+    || message.includes('HTTP 404')
+    || message.includes('HTTP 405');
+}
+
+async function pollOutlookVerificationCodeViaLocalHelper(state, step, options = {}) {
+  const mailbox = await getOutlookMailbox(state);
+  const {
+    filterAfterTimestamp = 0,
+    maxAttempts = 20,
+    intervalMs = 3000,
+    allowSeenAfter = 0,
+  } = options;
+  const minTimestamp = filterAfterTimestamp ? Math.max(0, filterAfterTimestamp - OUTLOOK_EMAIL_SKEW_MS) : 0;
+
+  const response = await fetch(LOCAL_OUTLOOK_HELPER_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      mailbox,
+      minTimestamp,
+      maxAttempts,
+      intervalMs,
+      allowSeenAfter,
+      count: 20,
+    }),
+    cache: 'no-store',
+  });
+
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch (_) {
+    payload = null;
+  }
+
+  if (!response.ok || payload?.error) {
+    const detail = payload?.error || `HTTP ${response.status}`;
+    throw new Error(`Local Outlook helper failed: ${detail}`);
+  }
+
+  if (payload?.refreshToken && payload.refreshToken !== mailbox.refreshToken) {
+    const nextMailbox = {
+      ...mailbox,
+      refreshToken: payload.refreshToken,
+    };
+    await setState({
+      outlookMailbox: nextMailbox,
+      mailInput: formatOutlookMailboxInput(nextMailbox),
+    });
+    chrome.runtime.sendMessage({
+      type: 'DATA_UPDATED',
+      payload: { mailInput: formatOutlookMailboxInput(nextMailbox) },
+    }).catch(() => {});
+  }
+
+  if (!payload?.code) {
+    throw new Error('Local Outlook helper returned no verification code.');
+  }
+
+  return {
+    ok: true,
+    code: payload.code,
+    emailTimestamp: payload.emailTimestamp || Date.now(),
+    messageId: payload.messageId || '',
+    source: payload.source || 'local_helper',
+  };
+}
+
+async function pollOutlookVerificationCode(state, step, options = {}) {
+  const mailbox = await getOutlookMailbox(state);
+  const {
+    filterAfterTimestamp = 0,
+    maxAttempts = 20,
+    intervalMs = 3000,
+    allowSeenAfter = 0,
+  } = options;
+  const minTimestamp = filterAfterTimestamp ? Math.max(0, filterAfterTimestamp - OUTLOOK_EMAIL_SKEW_MS) : 0;
+  let fallbackLogged = false;
+
+  await addLog(`Step ${step}: Polling Outlook mailbox ${mailbox.email} via local helper...`);
+  try {
+    return await pollOutlookVerificationCodeViaLocalHelper(state, step, options);
+  } catch (err) {
+    if (!isOutlookHelperUnavailableError(err)) {
+      throw err;
+    }
+    await addLog(`Step ${step}: Local Outlook helper unavailable, falling back to browser fetch (${err.message})`, 'warn');
+  }
+
+  await addLog(`Step ${step}: Polling Outlook mailbox ${mailbox.email} via browser fetch fallback...`, 'warn');
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const allowFallback = Boolean(allowSeenAfter) && attempt >= allowSeenAfter;
+    if (allowFallback && !fallbackLogged) {
+      await addLog(`Step ${step}: No newer Outlook email yet, falling back to the latest matching message...`, 'warn');
+      fallbackLogged = true;
+    }
+
+    const messages = await fetchOutlookMessages(mailbox, {
+      onlyUnseen: attempt <= 3,
+      count: 15,
+    });
+    const candidate = pickOutlookVerificationCandidate(messages, {
+      minTimestamp,
+      allowFallback,
+    });
+
+    if (candidate) {
+      await markOutlookMessageRead(mailbox, candidate.id, candidate.apiMode || 'rest');
+      return {
+        ok: true,
+        code: candidate.code,
+        emailTimestamp: candidate.receivedTimestamp || Date.now(),
+        messageId: candidate.id,
+      };
+    }
+
+    if (attempt < maxAttempts) {
+      await new Promise(resolve => setTimeout(resolve, intervalMs));
+    }
+  }
+
+  throw new Error('No matching Outlook verification email found. Make sure the mailbox can access the local Outlook helper or Microsoft APIs and is receiving OpenAI mail.');
 }
 
 // ============================================================
@@ -145,29 +773,77 @@ function normalizeBypassList(rawList) {
   return [...new Set([...DEFAULT_PROXY_BYPASS_LIST, ...values])];
 }
 
+function normalizeProxySettings(settings = {}, fallback = DEFAULT_PROXY_SETTINGS) {
+  const source = settings || {};
+  const base = fallback || DEFAULT_PROXY_SETTINGS;
+  return {
+    ...base,
+    ...source,
+    enabled: source.enabled !== undefined ? Boolean(source.enabled) : Boolean(base.enabled),
+    scheme: normalizeProxyScheme(source.scheme !== undefined ? source.scheme : base.scheme),
+    host: normalizeProxyHost(source.host !== undefined ? source.host : base.host),
+    port: String(source.port !== undefined ? source.port : base.port || '').trim(),
+    username: String(source.username !== undefined ? source.username : base.username || ''),
+    rememberPassword: source.rememberPassword !== undefined
+      ? Boolean(source.rememberPassword)
+      : Boolean(base.rememberPassword),
+    bypassList: String(
+      source.bypassList !== undefined
+        ? source.bypassList
+        : (base.bypassList || DEFAULT_PROXY_SETTINGS.bypassList)
+    ),
+  };
+}
+
+function formatProxyStatusText(settings) {
+  const scheme = normalizeProxyScheme(settings?.scheme || 'http').toUpperCase();
+  const host = normalizeProxyHost(settings?.host);
+  const port = String(settings?.port || '').trim();
+  return `${scheme} ${host}${port ? `:${port}` : ''}`.trim();
+}
+
 async function getStoredProxySettings() {
   const data = await chrome.storage.local.get(PROXY_SETTINGS_KEY);
-  return { ...DEFAULT_PROXY_SETTINGS, ...(data[PROXY_SETTINGS_KEY] || {}) };
+  return normalizeProxySettings(data[PROXY_SETTINGS_KEY] || {}, DEFAULT_PROXY_SETTINGS);
 }
 
 async function saveStoredProxySettings(updates) {
   const current = await getStoredProxySettings();
-  const next = {
-    ...current,
-    ...updates,
-    scheme: normalizeProxyScheme(updates.scheme !== undefined ? updates.scheme : current.scheme),
-    host: normalizeProxyHost(updates.host !== undefined ? updates.host : current.host),
-    port: String(updates.port !== undefined ? updates.port : current.port || '').trim(),
-    username: String(updates.username !== undefined ? updates.username : current.username || ''),
-    bypassList: String(updates.bypassList !== undefined ? updates.bypassList : current.bypassList || DEFAULT_PROXY_SETTINGS.bypassList),
-  };
+  const next = normalizeProxySettings({ ...current, ...(updates || {}) }, current);
   await chrome.storage.local.set({ [PROXY_SETTINGS_KEY]: next });
   return next;
+}
+
+async function getActiveProxySettings() {
+  const data = await chrome.storage.session.get(PROXY_ACTIVE_SETTINGS_KEY);
+  const raw = data[PROXY_ACTIVE_SETTINGS_KEY];
+  if (!raw) return null;
+  return normalizeProxySettings(raw, { ...DEFAULT_PROXY_SETTINGS, enabled: true });
+}
+
+async function saveActiveProxySettings(settings) {
+  const next = normalizeProxySettings({ ...(settings || {}), enabled: true }, { ...DEFAULT_PROXY_SETTINGS, enabled: true });
+  await chrome.storage.session.set({ [PROXY_ACTIVE_SETTINGS_KEY]: next });
+  return next;
+}
+
+async function clearActiveProxySettings() {
+  await chrome.storage.session.remove(PROXY_ACTIVE_SETTINGS_KEY);
 }
 
 async function getProxySessionAuth() {
   const data = await chrome.storage.session.get(PROXY_AUTH_SESSION_KEY);
   return data[PROXY_AUTH_SESSION_KEY] || null;
+}
+
+async function getProxyTemplateAuth() {
+  const data = await chrome.storage.session.get(PROXY_TEMPLATE_AUTH_SESSION_KEY);
+  return data[PROXY_TEMPLATE_AUTH_SESSION_KEY] || null;
+}
+
+async function getPersistentProxyAuth() {
+  const data = await chrome.storage.local.get(PROXY_PERSISTENT_AUTH_KEY);
+  return data[PROXY_PERSISTENT_AUTH_KEY] || null;
 }
 
 async function saveProxySessionAuth(settings, password) {
@@ -188,12 +864,78 @@ async function saveProxySessionAuth(settings, password) {
   return snapshot;
 }
 
+async function saveProxyTemplateAuth(settings, password) {
+  const secret = String(password || '');
+  if (!secret) {
+    await chrome.storage.session.remove(PROXY_TEMPLATE_AUTH_SESSION_KEY);
+    return null;
+  }
+
+  const snapshot = {
+    scheme: normalizeProxyScheme(settings.scheme),
+    host: normalizeProxyHost(settings.host),
+    port: String(settings.port || '').trim(),
+    username: String(settings.username || ''),
+    password: secret,
+  };
+  await chrome.storage.session.set({ [PROXY_TEMPLATE_AUTH_SESSION_KEY]: snapshot });
+  return snapshot;
+}
+
+async function savePersistentProxyAuth(settings, password) {
+  const secret = String(password || '');
+  if (!secret) {
+    await chrome.storage.local.remove(PROXY_PERSISTENT_AUTH_KEY);
+    return null;
+  }
+
+  const snapshot = {
+    scheme: normalizeProxyScheme(settings.scheme),
+    host: normalizeProxyHost(settings.host),
+    port: String(settings.port || '').trim(),
+    username: String(settings.username || ''),
+    password: secret,
+  };
+  await chrome.storage.local.set({ [PROXY_PERSISTENT_AUTH_KEY]: snapshot });
+  return snapshot;
+}
+
 function hasMatchingProxySessionAuth(settings, auth) {
   if (!auth || !auth.password) return false;
   return normalizeProxyScheme(auth.scheme) === normalizeProxyScheme(settings.scheme)
     && normalizeProxyHost(auth.host) === normalizeProxyHost(settings.host)
     && String(auth.port || '').trim() === String(settings.port || '').trim()
     && String(auth.username || '') === String(settings.username || '');
+}
+
+function hasMatchingProxyEndpoint(settings, auth) {
+  if (!settings || !auth) return false;
+  return normalizeProxyScheme(auth.scheme) === normalizeProxyScheme(settings.scheme)
+    && normalizeProxyHost(auth.host) === normalizeProxyHost(settings.host)
+    && String(auth.port || '').trim() === String(settings.port || '').trim();
+}
+
+async function getEffectiveProxySettings() {
+  const active = await getActiveProxySettings();
+  if (active?.enabled && active.host && active.port) {
+    return active;
+  }
+  return await getStoredProxySettings();
+}
+
+async function getTemplateProxyPassword(settings) {
+  const [templateAuth, persistentAuth] = await Promise.all([
+    getProxyTemplateAuth(),
+    getPersistentProxyAuth(),
+  ]);
+
+  if (hasMatchingProxySessionAuth(settings, templateAuth)) {
+    return templateAuth.password;
+  }
+  if (settings?.rememberPassword && hasMatchingProxySessionAuth(settings, persistentAuth)) {
+    return persistentAuth.password;
+  }
+  return '';
 }
 
 async function getProxyRuntime() {
@@ -304,28 +1046,36 @@ function clearChromeProxyConfig() {
 }
 
 async function buildProxyState() {
-  const [settings, runtime, proxyConfig, sessionAuth] = await Promise.all([
+  const [settings, activeSettings, runtime, proxyConfig, sessionAuth, templateAuth, persistentAuth] = await Promise.all([
     getStoredProxySettings(),
+    getActiveProxySettings(),
     getProxyRuntime(),
     getChromeProxyConfig(),
     getProxySessionAuth(),
+    getProxyTemplateAuth(),
+    getPersistentProxyAuth(),
   ]);
 
   const browserMode = proxyConfig?.value?.mode || 'system';
   const actualProxy = proxyConfig?.value?.rules?.singleProxy || null;
   const modeInfo = describeBrowserProxyMode(browserMode, actualProxy);
-  const authConfigured = settings.enabled && hasMatchingProxySessionAuth(settings, sessionAuth);
+  const effectiveSettings = activeSettings?.enabled ? activeSettings : settings;
+  const authConfigured = hasMatchingProxySessionAuth(effectiveSettings, sessionAuth)
+    || hasMatchingProxySessionAuth(settings, templateAuth)
+    || (settings.rememberPassword && hasMatchingProxySessionAuth(settings, persistentAuth));
 
   return {
     settings: {
       ...settings,
       hasPassword: authConfigured,
+      hasPersistentPassword: settings.rememberPassword && hasMatchingProxySessionAuth(settings, persistentAuth),
     },
     runtime: {
       ...runtime,
+      activeProxyUsername: modeInfo.active ? (runtime.activeProxyUsername || activeSettings?.username || '') : '',
       active: modeInfo.active,
       statusText: modeInfo.statusText,
-      detail: modeInfo.detail,
+      detail: modeInfo.active ? (runtime.detail || modeInfo.detail) : modeInfo.detail,
       browserMode,
       levelOfControl: proxyConfig?.levelOfControl || 'unknown',
     },
@@ -341,48 +1091,95 @@ async function broadcastProxyState() {
   return state;
 }
 
-async function applyProxySettings(updates = {}, options = {}) {
-  const persist = options.persist !== false;
-  const logChange = options.log !== false;
-  const current = await getStoredProxySettings();
+async function activateProxyOverride(settings, options = {}) {
   const currentSessionAuth = await getProxySessionAuth();
-  const passwordProvided = Object.prototype.hasOwnProperty.call(updates, 'password');
-  const next = {
-    ...current,
-    ...updates,
-    enabled: true,
-    scheme: normalizeProxyScheme(updates.scheme !== undefined ? updates.scheme : current.scheme),
-    host: normalizeProxyHost(updates.host !== undefined ? updates.host : current.host),
-    port: String(updates.port !== undefined ? updates.port : current.port || '').trim(),
-    username: String(updates.username !== undefined ? updates.username : current.username || ''),
-    bypassList: String(updates.bypassList !== undefined ? updates.bypassList : current.bypassList || DEFAULT_PROXY_SETTINGS.bypassList),
-  };
+  const next = normalizeProxySettings({ ...(settings || {}), enabled: true }, { ...DEFAULT_PROXY_SETTINGS, enabled: true });
+  const now = Date.now();
 
   await setChromeProxyConfig(buildChromeProxyConfig(next));
+  await saveActiveProxySettings(next);
 
-  if (persist) {
-    await saveStoredProxySettings(next);
-  }
-
-  if (passwordProvided) {
-    await saveProxySessionAuth(next, updates.password);
+  if (Object.prototype.hasOwnProperty.call(options, 'password')) {
+    await saveProxySessionAuth(next, options.password);
   } else if (!hasMatchingProxySessionAuth(next, currentSessionAuth)) {
     await saveProxySessionAuth(next, '');
   }
 
   await saveProxyRuntime({
     active: true,
-    statusText: `${next.scheme.toUpperCase()} ${next.host}:${next.port}`,
-    detail: `Manual proxy active. Localhost bypassed: ${DEFAULT_PROXY_BYPASS_LIST.join(', ')}`,
-    updatedAt: Date.now(),
+    statusText: formatProxyStatusText(next),
+    detail: options.detail || `Manual proxy active. Localhost bypassed: ${DEFAULT_PROXY_BYPASS_LIST.join(', ')}`,
+    updatedAt: now,
     lastError: '',
+    lastErrorAt: null,
+    lastProxyError: '',
+    lastProxyErrorAt: null,
+    activeProxyUsername: next.username || '',
+    ...(options.runtimeUpdates || {}),
   });
 
-  if (logChange) {
-    await addLog(`Proxy enabled: ${next.scheme.toUpperCase()} ${next.host}:${next.port}`, 'info');
+  if (options.logMessage) {
+    await addLog(options.logMessage, options.logLevel || 'info');
   }
 
   return broadcastProxyState();
+}
+
+async function applyProxySettings(updates = {}, options = {}) {
+  const persist = options.persist !== false;
+  const logChange = options.log !== false;
+  const current = await getStoredProxySettings();
+  const [currentTemplateAuth, currentPersistentAuth] = await Promise.all([
+    getProxyTemplateAuth(),
+    getPersistentProxyAuth(),
+  ]);
+  const passwordProvided = Object.prototype.hasOwnProperty.call(updates, 'password');
+  const next = normalizeProxySettings({ ...current, ...updates, enabled: true }, current);
+
+  if (persist) {
+    await saveStoredProxySettings(next);
+  }
+
+  if (passwordProvided) {
+    await saveProxyTemplateAuth(next, updates.password);
+    if (next.rememberPassword) {
+      await savePersistentProxyAuth(next, updates.password);
+    } else {
+      await savePersistentProxyAuth(next, '');
+    }
+  } else if (!hasMatchingProxySessionAuth(next, currentTemplateAuth)) {
+    await saveProxyTemplateAuth(next, '');
+  }
+  if (!next.rememberPassword) {
+    await savePersistentProxyAuth(next, '');
+  }
+
+  const activationOptions = {
+    detail: `Manual proxy active. Localhost bypassed: ${DEFAULT_PROXY_BYPASS_LIST.join(', ')}`,
+    runtimeUpdates: {
+      publicIp: 'Unknown',
+      publicLoc: '',
+      publicPlace: '',
+      ipSource: '',
+      responseTimeMs: null,
+      activeSessionId: '',
+      lastPrepareAttempts: 0,
+      lastPrepareForcedReuse: false,
+    },
+  };
+  if (passwordProvided) {
+    activationOptions.password = updates.password;
+  } else if (hasMatchingProxySessionAuth(next, currentTemplateAuth)) {
+    activationOptions.password = currentTemplateAuth.password;
+  } else if (next.rememberPassword && hasMatchingProxySessionAuth(next, currentPersistentAuth)) {
+    activationOptions.password = currentPersistentAuth.password;
+  }
+  if (logChange) {
+    activationOptions.logMessage = `Proxy enabled: ${formatProxyStatusText(next)}`;
+  }
+
+  await setState({ registrationProxyPrepared: false });
+  return activateProxyOverride(next, activationOptions);
 }
 
 async function disableProxyOverride(options = {}) {
@@ -391,6 +1188,8 @@ async function disableProxyOverride(options = {}) {
   const current = await getStoredProxySettings();
 
   await clearChromeProxyConfig();
+  await clearActiveProxySettings();
+  await saveProxySessionAuth(current, '');
 
   if (persist) {
     await chrome.storage.local.set({
@@ -405,19 +1204,57 @@ async function disableProxyOverride(options = {}) {
     active: false,
     statusText: 'Browser Default',
     detail: 'Extension proxy override cleared. Browser follows its default network settings.',
-    publicIp: 'Unknown',
-    publicLoc: '',
-    publicPlace: '',
-    ipSource: '',
-    responseTimeMs: null,
+    ...ProxyHealth.getClearedProxyProbeState(),
     updatedAt: Date.now(),
     lastError: '',
+    lastErrorAt: null,
+    lastProxyError: '',
+    lastProxyErrorAt: null,
+    activeSessionId: '',
+    activeProxyUsername: '',
+    lastPrepareAttempts: 0,
+    lastPrepareForcedReuse: false,
   });
 
   if (logChange) {
     await addLog('Proxy override cleared', 'info');
   }
 
+  await setState({ registrationProxyPrepared: false });
+  return broadcastProxyState();
+}
+
+async function clearActiveProxyOverrideForFailure(errorMessage, options = {}) {
+  const [activeSettings, storedSettings, runtime] = await Promise.all([
+    getActiveProxySettings(),
+    getStoredProxySettings(),
+    getProxyRuntime(),
+  ]);
+  const authSettings = activeSettings?.enabled ? activeSettings : storedSettings;
+  const now = Date.now();
+  const normalizedError = String(errorMessage || '').trim();
+  const normalizedLastProxyError = String(options.lastProxyError || normalizedError).trim();
+
+  await clearChromeProxyConfig();
+  await clearActiveProxySettings();
+  await saveProxySessionAuth(authSettings || DEFAULT_PROXY_SETTINGS, '');
+  await saveProxyRuntime({
+    active: false,
+    statusText: 'Browser Default',
+    detail: options.detail || 'Extension proxy override cleared after proxy failure. Browser follows its default network settings.',
+    ...ProxyHealth.getClearedProxyProbeState(),
+    updatedAt: now,
+    lastError: normalizedError,
+    lastErrorAt: normalizedError ? now : null,
+    lastProxyError: normalizedLastProxyError,
+    lastProxyErrorAt: normalizedLastProxyError ? now : null,
+    activeSessionId: '',
+    activeProxyUsername: '',
+    lastPrepareAttempts: Number(options.lastPrepareAttempts || 0),
+    lastPrepareForcedReuse: Boolean(options.lastPrepareForcedReuse),
+    lastRegistrationPublicIp: String(options.lastRegistrationPublicIp || runtime.lastRegistrationPublicIp || '').trim(),
+  });
+  await setState({ registrationProxyPrepared: false });
   return broadcastProxyState();
 }
 
@@ -446,7 +1283,8 @@ function parseCloudflareTrace(text) {
   return result;
 }
 
-async function probePublicIp(timeoutMs = 8000) {
+async function probePublicIp(timeoutMs = 8000, options = {}) {
+  const logProbe = options.log !== false;
   const probes = [
     {
       name: 'cloudflare_trace',
@@ -508,12 +1346,17 @@ async function probePublicIp(timeoutMs = 8000) {
         responseTimeMs: result.responseTimeMs,
         updatedAt: result.checkedAt,
         lastError: '',
+        lastErrorAt: null,
+        lastProxyError: '',
+        lastProxyErrorAt: null,
       });
-      const locationText = result.loc || result.place;
-      await addLog(
-        `Public IP probe: ${result.ip}${locationText ? ` (${locationText})` : ''} via ${probe.name} (${result.responseTimeMs}ms)`,
-        'info'
-      );
+      if (logProbe) {
+        const locationText = result.loc || result.place;
+        await addLog(
+          `Public IP probe: ${result.ip}${locationText ? ` (${locationText})` : ''} via ${probe.name} (${result.responseTimeMs}ms)`,
+          'info'
+        );
+      }
       await broadcastProxyState();
       return result;
     } catch (err) {
@@ -525,28 +1368,254 @@ async function probePublicIp(timeoutMs = 8000) {
   }
 
   const message = `Public IP probe failed (${failures.join('; ')})`;
-  await saveProxyRuntime({
+  const now = Date.now();
+  const currentRuntime = await getProxyRuntime();
+  const stickyProxyError = ProxyHealth.shouldAbortProxyPreparation({
+    ...currentRuntime,
     publicIp: 'Unknown',
-    publicLoc: '',
-    publicPlace: '',
-    ipSource: '',
-    responseTimeMs: null,
-    updatedAt: Date.now(),
-    lastError: message,
+  }, { now, maxAgeMs: 30000 })
+    ? currentRuntime.lastProxyError
+    : '';
+  await saveProxyRuntime({
+    ...ProxyHealth.getClearedProxyProbeState(),
+    updatedAt: now,
+    lastError: stickyProxyError || message,
+    lastErrorAt: now,
   });
-  await addLog(message, 'warn');
+  if (logProbe) {
+    await addLog(message, 'warn');
+  }
   await broadcastProxyState();
   throw new Error(message);
 }
 
-async function initializeProxyOverride() {
+function buildRegistrationProxyDetail(sessionId) {
+  if (sessionId) {
+    return `Registration proxy active. Sticky session: ${sessionId}. Localhost bypassed: ${DEFAULT_PROXY_BYPASS_LIST.join(', ')}`;
+  }
+  return `Registration proxy active. Localhost bypassed: ${DEFAULT_PROXY_BYPASS_LIST.join(', ')}`;
+}
+
+async function prepareRegistrationProxyWithIpCheck(maxAttempts = 4) {
+  const [baseSettings, activeAuth, runtime] = await Promise.all([
+    getStoredProxySettings(),
+    getProxySessionAuth(),
+    getProxyRuntime(),
+  ]);
+  const templatePassword = await getTemplateProxyPassword(baseSettings);
+
+  if (!baseSettings.enabled || !baseSettings.host || !baseSettings.port) {
+    await setState({ registrationProxyPrepared: false });
+    return null;
+  }
+
+  let seedPassword = templatePassword;
+  if (!seedPassword && hasMatchingProxyEndpoint(baseSettings, activeAuth)) {
+    seedPassword = activeAuth.password;
+  }
+
+  if (baseSettings.username && !seedPassword) {
+    throw new Error('Proxy password is not available. Re-enter it in the side panel, or enable Remember Pass before starting registration.');
+  }
+
+  let attempts = 0;
+  let finalSettings = normalizeProxySettings(baseSettings, baseSettings);
+  let finalPassword = seedPassword;
+  let finalSessionId = '';
+  let finalPublicIp = '';
+  let forcedReuse = false;
+  const previousIp = String(runtime.lastRegistrationPublicIp || '').trim();
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    attempts = attempt;
+
+    let candidateSettings = normalizeProxySettings(baseSettings, baseSettings);
+    let candidatePassword = seedPassword;
+    let sessionId = '';
+
+    if (ProxyRuntime?.prepareRuntimeProxyConfig) {
+      const prepared = ProxyRuntime.prepareRuntimeProxyConfig({
+        host: baseSettings.host,
+        username: baseSettings.username,
+        password: seedPassword,
+      });
+      if (prepared?.rewritten) {
+        sessionId = prepared.sessionId || '';
+        candidateSettings = normalizeProxySettings({
+          ...baseSettings,
+          username: prepared.username,
+        }, baseSettings);
+        candidatePassword = prepared.password;
+      }
+    }
+
+    const activationOptions = {
+      detail: buildRegistrationProxyDetail(sessionId),
+      runtimeUpdates: {
+        publicIp: 'Unknown',
+        publicLoc: '',
+        publicPlace: '',
+        ipSource: '',
+        responseTimeMs: null,
+        activeSessionId: sessionId,
+        lastPrepareAttempts: attempt,
+        lastPrepareForcedReuse: false,
+      },
+    };
+    if (candidatePassword) {
+      activationOptions.password = candidatePassword;
+    }
+    await activateProxyOverride(candidateSettings, activationOptions);
+
+    let publicIp = '';
+    try {
+      const probe = await probePublicIp(8000, { log: false });
+      publicIp = String(probe?.ip || '').trim();
+    } catch (_) {
+      publicIp = '';
+    }
+
+    const attemptParts = [`[系统] 代理准备第 ${attempt}/${maxAttempts} 次`];
+    if (sessionId) {
+      attemptParts.push(`session=${sessionId}`);
+    }
+    attemptParts.push(`出口IP=${publicIp || '未知'}`);
+    await addLog(attemptParts.join('，'), 'info');
+
+    const sameAsPrevious = Boolean(publicIp && previousIp && publicIp === previousIp);
+    const canRetry = Boolean(sessionId) && attempt < maxAttempts;
+    const shouldRetryUnknownIp = Boolean(!publicIp && sessionId && attempt < maxAttempts);
+
+    finalSettings = candidateSettings;
+    finalPassword = candidatePassword;
+    finalSessionId = sessionId;
+    finalPublicIp = publicIp;
+    forcedReuse = sameAsPrevious;
+
+    if (sameAsPrevious && canRetry) {
+      await addLog(`[警告] 当前出口 IP 与上一轮相同 (${publicIp})，继续切换新 session 重试`, 'warn');
+      continue;
+    }
+    if (shouldRetryUnknownIp) {
+      await addLog('[警告] 未能解析当前出口 IP，继续切换新 session 重试', 'warn');
+      continue;
+    }
+    break;
+  }
+
+  const runtimeAfterPrepare = await getProxyRuntime();
+  if (!finalPublicIp && ProxyHealth.shouldAbortProxyPreparation(runtimeAfterPrepare, { maxAgeMs: 30000, includeProbeFailures: true })) {
+    const proxyError = ProxyHealth.normalizeProxyError(runtimeAfterPrepare.lastProxyError || runtimeAfterPrepare.lastError);
+    const message = ProxyHealth.isPublicIpProbeFailure(proxyError)
+      ? `Registration proxy failed the exit-IP health check (${proxyError}).`
+      : `Registration proxy is unreachable (${proxyError || 'Unknown proxy error'}). Fix proxy host/port/auth or switch proxy before retrying.`;
+    await clearActiveProxyOverrideForFailure(proxyError || message, {
+      detail: 'Extension proxy override cleared after proxy prepare failed. Browser follows its default network settings.',
+      lastProxyError: proxyError || message,
+      lastPrepareAttempts: attempts,
+      lastPrepareForcedReuse: forcedReuse,
+      lastRegistrationPublicIp: previousIp,
+    });
+    await addLog(`[错误] ${message}`, 'error');
+    await addLog('[系统] 已清除当前浏览器代理覆盖，避免继续使用故障代理', 'warn');
+    throw new Error(message);
+  }
+
+  await saveProxyRuntime({
+    active: true,
+    statusText: formatProxyStatusText(finalSettings),
+    detail: buildRegistrationProxyDetail(finalSessionId),
+    updatedAt: Date.now(),
+    lastError: '',
+    lastErrorAt: null,
+    lastProxyError: '',
+    lastProxyErrorAt: null,
+    activeSessionId: finalSessionId,
+    activeProxyUsername: finalSettings.username || '',
+    lastPrepareAttempts: attempts,
+    lastPrepareForcedReuse: forcedReuse,
+    lastRegistrationPublicIp: finalPublicIp || previousIp,
+  });
+  await broadcastProxyState();
+
+  if (finalSessionId) {
+    await addLog(`[系统] IPRoyal 粘性代理已切换新会话: ${finalSessionId}`, 'info');
+  }
+  if (finalPublicIp) {
+    await addLog(`[系统] 当前真实出口 IP: ${finalPublicIp}`, 'info');
+  } else {
+    await addLog('[警告] 未能解析当前真实出口 IP，将继续使用当前代理', 'warn');
+  }
+  if (attempts > 1) {
+    await addLog(`[系统] 为避免复用上一轮 IP，代理会话已重试 ${attempts} 次`, 'info');
+  }
+  if (forcedReuse && finalPublicIp) {
+    await addLog(`[警告] 多次切换后仍复用上一轮出口 IP: ${finalPublicIp}`, 'warn');
+  }
+
+  await setState({ registrationProxyPrepared: true });
+  return {
+    settings: finalSettings,
+    password: finalPassword,
+    sessionId: finalSessionId,
+    publicIp: finalPublicIp,
+    attempts,
+    forcedReuse,
+  };
+}
+
+async function ensureRegistrationProxyPrepared(state) {
+  if (state.registrationProxyPrepared) {
+    return state;
+  }
+
   const settings = await getStoredProxySettings();
+  if (!settings.enabled || !settings.host || !settings.port) {
+    return state;
+  }
+
+  await addLog('Step 1: Preparing registration proxy and checking exit IP...');
+  await prepareRegistrationProxyWithIpCheck();
+  return await getState();
+}
+
+async function initializeProxyOverride() {
+  const [activeSettings, storedSettings, activeAuth, templateAuth, persistentAuth, runtime] = await Promise.all([
+    getActiveProxySettings(),
+    getStoredProxySettings(),
+    getProxySessionAuth(),
+    getProxyTemplateAuth(),
+    getPersistentProxyAuth(),
+    getProxyRuntime(),
+  ]);
+
+  const restoringActive = Boolean(activeSettings?.host && activeSettings?.port);
+  const settings = restoringActive ? activeSettings : storedSettings;
+
   if (!settings.enabled || !settings.host || !settings.port) {
     return;
   }
 
   try {
-    await applyProxySettings(settings, { persist: false, log: false });
+    const activationOptions = {
+      detail: restoringActive
+        ? (runtime.detail || buildRegistrationProxyDetail(runtime.activeSessionId))
+        : `Manual proxy active. Localhost bypassed: ${DEFAULT_PROXY_BYPASS_LIST.join(', ')}`,
+      runtimeUpdates: restoringActive
+        ? {
+          activeSessionId: runtime.activeSessionId || '',
+          activeProxyUsername: settings.username || '',
+        }
+        : {},
+    };
+    if (hasMatchingProxySessionAuth(settings, activeAuth)) {
+      activationOptions.password = activeAuth.password;
+    } else if (hasMatchingProxySessionAuth(settings, templateAuth)) {
+      activationOptions.password = templateAuth.password;
+    } else if (settings.rememberPassword && hasMatchingProxySessionAuth(settings, persistentAuth)) {
+      activationOptions.password = persistentAuth.password;
+    }
+    await activateProxyOverride(settings, activationOptions);
   } catch (err) {
     await saveProxyRuntime({
       active: false,
@@ -568,7 +1637,7 @@ chrome.webRequest.onAuthRequired.addListener(
           return;
         }
 
-        const settings = await getStoredProxySettings();
+        const settings = await getEffectiveProxySettings();
         const sessionAuth = await getProxySessionAuth();
         if (!settings.enabled || !settings.username || !hasMatchingProxySessionAuth(settings, sessionAuth)) {
           callback({});
@@ -627,13 +1696,43 @@ chrome.webRequest.onErrorOccurred.addListener(
 
 if (chrome.proxy?.onProxyError) {
   chrome.proxy.onProxyError.addListener((details) => {
+    if (proxyErrorRecoveryInFlight) {
+      return;
+    }
     const message = [details.error, details.details].filter(Boolean).join(': ') || 'Unknown proxy error';
-    saveProxyRuntime({
-      updatedAt: Date.now(),
-      lastError: message,
-    }).catch(() => {});
-    addLog(`Proxy error: ${message}`, 'warn').catch(() => {});
-    broadcastProxyState().catch(() => {});
+    const now = Date.now();
+    (async () => {
+      const [state, runtime] = await Promise.all([getState(), getProxyRuntime()]);
+      await saveProxyRuntime({
+        ...runtime,
+        ...ProxyHealth.getClearedProxyProbeState(),
+        updatedAt: now,
+        lastError: message,
+        lastErrorAt: now,
+        lastProxyError: message,
+        lastProxyErrorAt: now,
+      });
+      await setState({ registrationProxyPrepared: false });
+      await addLog(`Proxy error: ${message}`, 'warn');
+      await broadcastProxyState();
+
+      proxyErrorRecoveryInFlight = true;
+      try {
+        const probe = await probePublicIp(4000, { log: false });
+        if (state.registrationProxyPrepared) {
+          await setState({ registrationProxyPrepared: true });
+        }
+        const locationText = probe.loc || probe.place;
+        await addLog(
+          `Proxy error self-check recovered: ${probe.ip}${locationText ? ` (${locationText})` : ''}`,
+          'info'
+        );
+      } catch (_) {
+        // Keep the failed proxy state visible until the operator reapplies or clears it.
+      } finally {
+        proxyErrorRecoveryInFlight = false;
+      }
+    })().catch(() => {});
   });
 }
 
@@ -677,6 +1776,16 @@ async function registerTab(source, tabId) {
   registry[source] = { tabId, ready: true };
   await setState({ tabRegistry: registry });
   console.log(LOG_PREFIX, `Tab registered: ${source} -> ${tabId}`);
+}
+
+async function setTabReadyState(source, ready) {
+  const registry = await getTabRegistry();
+  if (!registry[source]) return;
+  registry[source] = {
+    ...registry[source],
+    ready: Boolean(ready),
+  };
+  await setState({ tabRegistry: registry });
 }
 
 async function isTabAlive(source) {
@@ -960,12 +2069,53 @@ async function sendToContentScript(source, message) {
   }
 
   console.log(LOG_PREFIX, `Sending to ${source} (tab ${entry.tabId}):`, message.type);
-  return chrome.tabs.sendMessage(entry.tabId, message);
+  try {
+    return await chrome.tabs.sendMessage(entry.tabId, message);
+  } catch (err) {
+    if (isClosedMessageChannelError(err)) {
+      await setTabReadyState(source, false);
+    }
+    throw err;
+  }
+}
+
+function isClosedMessageChannelError(err) {
+  if (MessageChannelUtils?.isClosedMessageChannelError) {
+    return MessageChannelUtils.isClosedMessageChannelError(err);
+  }
+  const message = String(err?.message || err || '');
+  return message.includes('message channel closed before a response was received')
+    || message.includes('message port closed before a response was received')
+    || message.includes('Receiving end does not exist');
 }
 
 // ============================================================
 // Logging
 // ============================================================
+
+async function forwardLogToLocalSink(entry) {
+  try {
+    await fetch(LOCAL_LOG_SINK_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(entry),
+      cache: 'no-store',
+    });
+  } catch (err) {
+    const now = Date.now();
+    if (now - lastLocalLogSinkWarningAt > 30000) {
+      lastLocalLogSinkWarningAt = now;
+      console.warn(LOG_PREFIX, 'Local log sink unavailable:', err?.message || err);
+    }
+  }
+}
+
+async function waitForFreshContentScriptReady(source, timeoutMs = 20000) {
+  await setTabReadyState(source, false);
+  await waitForContentScriptReady(source, timeoutMs);
+}
 
 async function addLog(message, level = 'info') {
   const state = await getState();
@@ -977,6 +2127,7 @@ async function addLog(message, level = 'info') {
   await setState({ logs });
   // Broadcast to side panel
   chrome.runtime.sendMessage({ type: 'LOG_ENTRY', payload: entry }).catch(() => {});
+  forwardLogToLocalSink(entry);
 }
 
 // ============================================================
@@ -1060,7 +2211,7 @@ async function handleMessage(message, sender) {
       const step = message.payload.step;
       // Save email if provided (from side panel step 3)
       if (message.payload.email) {
-        await setState({ email: message.payload.email });
+        await persistMailInput(message.payload.email);
       }
       await executeStep(step);
       return { ok: true };
@@ -1074,7 +2225,7 @@ async function handleMessage(message, sender) {
 
     case 'RESUME_AUTO_RUN': {
       if (message.payload.email) {
-        await setState({ email: message.payload.email });
+        await persistMailInput(message.payload.email);
       }
       resumeAutoRun();  // fire-and-forget
       return { ok: true };
@@ -1083,15 +2234,20 @@ async function handleMessage(message, sender) {
     case 'SAVE_SETTING': {
       const updates = {};
       if (message.payload.vpsUrl !== undefined) updates.vpsUrl = message.payload.vpsUrl;
-      if (message.payload.mailProvider !== undefined) updates.mailProvider = message.payload.mailProvider;
+      if (message.payload.mailProvider !== undefined) {
+        updates.mailProvider = normalizeMailProvider(message.payload.mailProvider);
+      }
       await setState(updates);
+      if (updates.mailProvider) {
+        await hydrateMailInputForProvider(updates.mailProvider);
+      }
       return { ok: true };
     }
 
     // Side panel data updates
     case 'SAVE_EMAIL': {
-      await setState({ email: message.payload.email });
-      return { ok: true };
+      const result = await persistMailInput(message.payload.email);
+      return { ok: true, ...result };
     }
 
     case 'GET_PROXY_STATE': {
@@ -1164,6 +2320,7 @@ async function handleStepData(step, payload) {
     case 8:
       if (payload.localhostUrl) {
         await setState({ localhostUrl: payload.localhostUrl });
+        await saveCompletedAccountIfNeeded();
         chrome.runtime.sendMessage({
           type: 'DATA_UPDATED',
           payload: { localhostUrl: payload.localhostUrl },
@@ -1213,11 +2370,15 @@ async function executeStep(step) {
   await setStepStatus(step, 'running');
   await addLog(`Step ${step} started`);
 
-  const state = await getState();
+  let state = await getState();
 
-  // Set flow start time on first step
-  if (step === 1 && !state.flowStartTime) {
-    await setState({ flowStartTime: Date.now() });
+  if (step === 1) {
+    state = await ensureRegistrationProxyPrepared(state);
+    if (!state.flowStartTime) {
+      const flowStartTime = Date.now();
+      await setState({ flowStartTime });
+      state = { ...state, flowStartTime };
+    }
   }
 
   try {
@@ -1237,6 +2398,7 @@ async function executeStep(step) {
   } catch (err) {
     await setStepStatus(step, 'failed');
     await addLog(`Step ${step} failed: ${err.message}`, 'error');
+    notifyStepError(step, err.message);
   }
 }
 
@@ -1274,6 +2436,21 @@ async function autoRunLoop(totalRuns) {
   autoRunTotalRuns = totalRuns;
   await setState({ autoRunning: true });
 
+  const initialState = await getState();
+  if (isOutlookMailProvider(initialState.mailProvider) && totalRuns > 1) {
+    await addLog('Outlook mode currently supports one mailbox per auto run. Use run count 1 or switch back to Duck mail.', 'error');
+    chrome.runtime.sendMessage({
+      type: 'AUTO_RUN_STATUS',
+      payload: { phase: 'stopped', currentRun: 0, totalRuns },
+    }).catch(() => {});
+    autoRunActive = false;
+    await setState({ autoRunning: false });
+    return;
+  }
+
+  let completedRuns = 0;
+  let stoppedEarly = false;
+
   for (let run = 1; run <= totalRuns; run++) {
     autoRunCurrentRun = run;
 
@@ -1284,9 +2461,13 @@ async function autoRunLoop(totalRuns) {
     const prevState = await getState();
     const keepSettings = {
       vpsUrl: prevState.vpsUrl,
-      mailProvider: prevState.mailProvider,
+      mailProvider: normalizeMailProvider(prevState.mailProvider),
       autoRunning: true,
     };
+    if (isOutlookMailProvider(prevState.mailProvider)) {
+      keepSettings.mailInput = prevState.mailInput || '';
+      keepSettings.outlookMailbox = prevState.outlookMailbox || null;
+    }
     await resetState();
     await setState(keepSettings);
     // Tell side panel to reset all UI
@@ -1340,17 +2521,23 @@ async function autoRunLoop(totalRuns) {
       if (stopped) break;
     }
 
-    if (stopped) break;
+    if (stopped) {
+      stoppedEarly = true;
+      break;
+    }
+    completedRuns = run;
     await addLog(`=== Run ${run}/${totalRuns} COMPLETE! ===`, 'ok');
   }
 
-  const completedRuns = autoRunCurrentRun;
-  if (completedRuns >= autoRunTotalRuns) {
+  if (!stoppedEarly && completedRuns >= autoRunTotalRuns) {
     await addLog(`=== All ${autoRunTotalRuns} runs completed successfully ===`, 'ok');
   } else {
     await addLog(`=== Stopped after ${completedRuns}/${autoRunTotalRuns} runs ===`, 'warn');
   }
-  chrome.runtime.sendMessage({ type: 'AUTO_RUN_STATUS', payload: { phase: 'complete', currentRun: completedRuns, totalRuns: autoRunTotalRuns } }).catch(() => {});
+  chrome.runtime.sendMessage({
+    type: 'AUTO_RUN_STATUS',
+    payload: { phase: stoppedEarly ? 'stopped' : 'complete', currentRun: completedRuns, totalRuns: autoRunTotalRuns },
+  }).catch(() => {});
   autoRunActive = false;
   await setState({ autoRunning: false });
 }
@@ -1367,7 +2554,10 @@ function waitForResume() {
 async function resumeAutoRun() {
   const state = await getState();
   if (!state.email) {
-    await addLog('Cannot resume: no email address. Paste email in Side Panel first.', 'error');
+    const message = isOutlookMailProvider(state.mailProvider)
+      ? 'Cannot resume: no Outlook mailbox configured. Paste the Outlook account string in Side Panel first.'
+      : 'Cannot resume: no email address. Paste email in Side Panel first.';
+    await addLog(message, 'error');
     return;
   }
   if (resumeResolver) {
@@ -1435,6 +2625,8 @@ async function executeStep2(state) {
   }
   await addLog(`Step 2: Opening auth URL...`);
   await reuseOrCreateTab('signup-page', state.oauthUrl);
+  await addLog('Step 2: Waiting for auth page content script...');
+  await waitForContentScriptReady('signup-page', 25000);
 
   await sendToContentScript('signup-page', {
     type: 'EXECUTE_STEP',
@@ -1492,50 +2684,107 @@ async function generateDuckEmailAddress() {
 // Step 3: Fill Email & Password (via signup-page.js)
 // ============================================================
 
-async function executeStep3(state) {
-  // Phase 1: Auto-generate duck email
-  let email = state.email; // may already be set if user pasted manually
-
-  if (!email) {
+async function resolveRegistrationEmail(state) {
+  if (isOutlookMailProvider(state.mailProvider)) {
     try {
-      email = await generateDuckEmailAddress();
-      await setState({ email });
-      // Update side panel email field
-      chrome.runtime.sendMessage({
-        type: 'DATA_UPDATED',
-        payload: { email },
-      }).catch(() => {});
-      await addLog(`Step 3: Auto-generated duck email: ${email}`, 'ok');
+      const mailbox = await getOutlookMailbox(state);
+      await setState({ email: mailbox.email });
+      await addLog(`Step 3: Using Outlook mailbox ${mailbox.email} as the registration email.`);
+      return mailbox.email;
     } catch (err) {
-      await addLog(`Step 3: Duck email auto-generation failed: ${err.message}. Falling back to manual mode.`, 'warn');
-      // Notify side panel to show pause bar
+      await addLog(`Step 3: ${err.message}`, 'warn');
       chrome.runtime.sendMessage({
         type: 'AUTO_RUN_STATUS',
         payload: { phase: 'waiting_email', fallback: true },
       }).catch(() => {});
-      // Wait for manual email input
       await waitForResume();
       const refreshedState = await getState();
-      email = refreshedState.email;
-      if (!email) {
-        throw new Error('No email address. Paste email in Side Panel first.');
-      }
+      const mailbox = await getOutlookMailbox(refreshedState);
+      await setState({ email: mailbox.email });
+      await addLog(`Step 3: Using Outlook mailbox ${mailbox.email} as the registration email.`, 'ok');
+      return mailbox.email;
     }
   }
 
-  // Phase 2: Fill signup form
-  const password = generatePassword();
-  await setState({ password });
+  let email = state.email;
+  if (email) {
+    return email;
+  }
 
-  await saveAccount({ email, password, createdAt: new Date().toISOString() });
+  try {
+    email = await generateDuckEmailAddress();
+    await setState({ email, mailInput: email });
+    chrome.runtime.sendMessage({
+      type: 'DATA_UPDATED',
+      payload: { email, mailInput: email },
+    }).catch(() => {});
+    await addLog(`Step 3: Auto-generated duck email: ${email}`, 'ok');
+    return email;
+  } catch (err) {
+    await addLog(`Step 3: Duck email auto-generation failed: ${err.message}. Falling back to manual mode.`, 'warn');
+    chrome.runtime.sendMessage({
+      type: 'AUTO_RUN_STATUS',
+      payload: { phase: 'waiting_email', fallback: true },
+    }).catch(() => {});
+    await waitForResume();
+    const refreshedState = await getState();
+    if (!refreshedState.email) {
+      throw new Error('No email address. Paste email in Side Panel first.');
+    }
+    return refreshedState.email;
+  }
+}
+
+async function executeStep3(state) {
+  const maxReloadRecoveryAttempts = 5;
+  const reloadReadyBaseTimeoutMs = 20000;
+  const reloadRetryIncrementMs = 1000;
+  const email = await resolveRegistrationEmail(state);
+
+  // Phase 2: Fill signup form
+  const password = state.password || generatePassword();
+  if (!state.password) {
+    await setState({ password });
+  }
 
   await addLog(`Step 3: Filling email ${email}, password generated (${password.length} chars)`);
-  await sendToContentScript('signup-page', {
+  const command = {
     type: 'EXECUTE_STEP',
     step: 3,
     source: 'background',
     payload: { email, password },
-  });
+  };
+
+  try {
+    const result = await sendToContentScript('signup-page', command);
+    if (result?.error) {
+      throw new Error(result.error);
+    }
+  } catch (err) {
+    if (!isClosedMessageChannelError(err)) {
+      throw err;
+    }
+
+    let lastReloadError = err;
+    for (let attempt = 1; attempt <= maxReloadRecoveryAttempts; attempt++) {
+      const readyTimeoutMs = reloadReadyBaseTimeoutMs + ((attempt - 1) * reloadRetryIncrementMs);
+      await addLog(`Step 3: Signup page reloaded during recovery. Waiting for the form to come back and retrying (${attempt}/${maxReloadRecoveryAttempts})...`, 'warn');
+      await waitForFreshContentScriptReady('signup-page', readyTimeoutMs);
+      try {
+        const retryResult = await sendToContentScript('signup-page', command);
+        if (retryResult?.error) {
+          throw new Error(retryResult.error);
+        }
+        return;
+      } catch (retryErr) {
+        if (!isClosedMessageChannelError(retryErr)) {
+          throw retryErr;
+        }
+        lastReloadError = retryErr;
+      }
+    }
+    throw lastReloadError;
+  }
 }
 
 // ============================================================
@@ -1543,16 +2792,16 @@ async function executeStep3(state) {
 // ============================================================
 
 function getMailConfig(state) {
-  const provider = state.mailProvider || 'qq';
+  const provider = normalizeMailProvider(state.mailProvider);
   if (provider === '163') {
     return { source: 'mail-163', url: 'https://mail.163.com/js6/main.jsp?df=mail163_letter#module=mbox.ListModule%7C%7B%22fid%22%3A1%2C%22order%22%3A%22date%22%2C%22desc%22%3Atrue%7D', label: '163 Mail' };
   }
   return { source: 'qq-mail', url: 'https://wx.mail.qq.com/', label: 'QQ Mail' };
 }
 
-async function executeStep4(state) {
+async function pollWebMailVerificationCode(state, step, options = {}) {
   const mail = getMailConfig(state);
-  await addLog(`Step 4: Opening ${mail.label}...`);
+  await addLog(`Step ${step}: Opening ${mail.label}...`);
 
   // For mail tabs, only create if not alive — don't navigate (preserves login session)
   const alive = await isTabAlive(mail.source);
@@ -1563,17 +2812,28 @@ async function executeStep4(state) {
     await reuseOrCreateTab(mail.source, mail.url);
   }
 
-  const result = await sendToContentScript(mail.source, {
+  return await sendToContentScript(mail.source, {
     type: 'POLL_EMAIL',
-    step: 4,
+    step,
     source: 'background',
-    payload: {
-      filterAfterTimestamp: state.flowStartTime || 0,
-      senderFilters: ['openai', 'noreply', 'verify', 'auth'],
-      subjectFilters: ['verify', 'verification', 'code', '验证', 'confirm'],
-      maxAttempts: 20,
-      intervalMs: 3000,
-    },
+    payload: options,
+  });
+}
+
+async function pollVerificationCode(state, step, options = {}) {
+  if (isOutlookMailProvider(state.mailProvider)) {
+    return await pollOutlookVerificationCode(state, step, options);
+  }
+  return await pollWebMailVerificationCode(state, step, options);
+}
+
+async function executeStep4(state) {
+  const result = await pollVerificationCode(state, 4, {
+    filterAfterTimestamp: state.flowStartTime || 0,
+    senderFilters: ['openai', 'noreply', 'verify', 'auth'],
+    subjectFilters: ['verify', 'verification', 'code', '验证', 'confirm'],
+    maxAttempts: 20,
+    intervalMs: 3000,
   });
 
   if (result && result.error) {
@@ -1665,7 +2925,7 @@ async function executeStep6(state) {
   // Phase 2: password page — wait for new content script to be ready, then fill password
   await addLog('Step 6: Waiting for password page to load...');
   // Wait for the new content script on the password page to send READY
-  await waitForContentScriptReady('signup-page', 20000);
+  await waitForFreshContentScriptReady('signup-page', 20000);
 
   // Send password fill command. After the content script fills the password and
   // clicks submit, the page navigates to the OTP page — which kills the content
@@ -1699,28 +2959,12 @@ async function executeStep6(state) {
 // ============================================================
 
 async function executeStep7(state) {
-  const mail = getMailConfig(state);
-  await addLog(`Step 7: Opening ${mail.label}...`);
-
-  const alive = await isTabAlive(mail.source);
-  if (alive) {
-    const tabId = await getTabId(mail.source);
-    await focusTab(tabId);
-  } else {
-    await reuseOrCreateTab(mail.source, mail.url);
-  }
-
-  const result = await sendToContentScript(mail.source, {
-    type: 'POLL_EMAIL',
-    step: 7,
-    source: 'background',
-    payload: {
-      filterAfterTimestamp: state.lastEmailTimestamp || state.flowStartTime || 0,
-      senderFilters: ['openai', 'noreply', 'verify', 'auth', 'chatgpt'],
-      subjectFilters: ['verify', 'verification', 'code', '验证', 'confirm', 'login'],
-      maxAttempts: 20,
-      intervalMs: 3000,
-    },
+  const result = await pollVerificationCode(state, 7, {
+    filterAfterTimestamp: state.lastEmailTimestamp || state.flowStartTime || 0,
+    senderFilters: ['openai', 'noreply', 'verify', 'auth', 'chatgpt'],
+    subjectFilters: ['verify', 'verification', 'code', '验证', 'confirm', 'login'],
+    maxAttempts: 20,
+    intervalMs: 3000,
   });
 
   if (result && result.error) {
@@ -1779,12 +3023,13 @@ async function executeStep8(state) {
         webNavListener = null;
         clearTimeout(timeout);
 
-        setState({ localhostUrl: details.url }).then(async () => {
-          addLog(`Step 8: Captured localhost URL: ${details.url}`, 'ok');
+        (async () => {
+          await handleStepData(8, { localhostUrl: details.url });
+          await addLog(`Step 8: Captured localhost URL: ${details.url}`, 'ok');
 
           // Close incognito window — login flow is done
           await closeIncognitoWindow();
-          addLog('Step 8: Incognito window closed.');
+          await addLog('Step 8: Incognito window closed.');
 
           // Bring VPS panel to front so user can see step 9
           const vpsTabId = await getTabId('vps-panel');
@@ -1792,14 +3037,10 @@ async function executeStep8(state) {
             await focusTab(vpsTabId);
           }
 
-          setStepStatus(8, 'completed');
+          await setStepStatus(8, 'completed');
           notifyStepComplete(8, { localhostUrl: details.url });
-          chrome.runtime.sendMessage({
-            type: 'DATA_UPDATED',
-            payload: { localhostUrl: details.url },
-          }).catch(() => {});
           resolve();
-        });
+        })().catch(reject);
       }
     };
 
@@ -1863,7 +3104,7 @@ async function executeStep8(state) {
               const retryStepState = await getState();
               if (retryStepState.stepStatuses?.[6] !== 'completed') {
                 await addLog('Step 8: Waiting for password page after retry login...');
-                await waitForContentScriptReady('signup-page', 20000);
+                await waitForFreshContentScriptReady('signup-page', 20000);
                 try {
                   await Promise.race([
                     sendToContentScript('signup-page', {
@@ -1882,27 +3123,13 @@ async function executeStep8(state) {
 
               // Re-do verification code if needed (step 7)
               await addLog('Step 8: Re-fetching login verification code (step 7)...');
-              const mail = getMailConfig(state);
-              const alive = await isTabAlive(mail.source);
-              if (alive) {
-                const mailTabId = await getTabId(mail.source);
-                await focusTab(mailTabId);
-              } else {
-                await reuseOrCreateTab(mail.source, mail.url);
-              }
-
-              const result = await sendToContentScript(mail.source, {
-                type: 'POLL_EMAIL',
-                step: 7,
-                source: 'background',
-                payload: {
-                  filterAfterTimestamp: state.lastEmailTimestamp || state.flowStartTime || 0,
-                  senderFilters: ['openai', 'noreply', 'verify', 'auth', 'chatgpt'],
-                  subjectFilters: ['verify', 'verification', 'code', '验证', 'confirm', 'login'],
-                  maxAttempts: 10,
-                  intervalMs: 3000,
-                  allowSeenAfter: 5, // retry scenario: use seen code after 5 attempts
-                },
+              const result = await pollVerificationCode(state, 7, {
+                filterAfterTimestamp: state.lastEmailTimestamp || state.flowStartTime || 0,
+                senderFilters: ['openai', 'noreply', 'verify', 'auth', 'chatgpt'],
+                subjectFilters: ['verify', 'verification', 'code', '验证', 'confirm', 'login'],
+                maxAttempts: 10,
+                intervalMs: 3000,
+                allowSeenAfter: 5, // retry scenario: use the latest matching code after 5 attempts
               });
 
               if (result && result.code) {

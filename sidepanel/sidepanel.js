@@ -13,6 +13,9 @@ const displayLocalhostUrl = document.getElementById('display-localhost-url');
 const displayStatus = document.getElementById('display-status');
 const statusBar = document.getElementById('status-bar');
 const inputEmail = document.getElementById('input-email');
+const mailInputLabel = document.getElementById('mail-input-label');
+const mailInputHint = document.getElementById('mail-input-hint');
+const mailAutoHint = document.getElementById('mail-auto-hint');
 const btnReset = document.getElementById('btn-reset');
 const stepsProgress = document.getElementById('steps-progress');
 const btnAutoRun = document.getElementById('btn-auto-run');
@@ -33,6 +36,7 @@ const inputProxyHost = document.getElementById('input-proxy-host');
 const inputProxyPort = document.getElementById('input-proxy-port');
 const inputProxyUsername = document.getElementById('input-proxy-username');
 const inputProxyPassword = document.getElementById('input-proxy-password');
+const inputProxyRemember = document.getElementById('input-proxy-remember');
 const btnApplyProxy = document.getElementById('btn-apply-proxy');
 const btnClearProxy = document.getElementById('btn-clear-proxy');
 const btnCheckIp = document.getElementById('btn-check-ip');
@@ -44,6 +48,36 @@ const displayProxyDetail = document.getElementById('display-proxy-detail');
 
 let failureCountdownTimer = null;
 let proxyBusy = false;
+
+const MAIL_UI_CONFIG = {
+  '163': {
+    label: 'Email',
+    inputType: 'text',
+    placeholder: '请粘贴 DuckDuckGo 邮箱地址',
+    title: 'DuckDuckGo 临时邮箱地址',
+    hint: '从 DuckDuckGo 获取的临时邮箱，用于接收验证码',
+    resumeHint: 'Paste email above, then continue',
+    emptyMessage: 'Please paste DuckDuckGo email first!',
+  },
+  qq: {
+    label: 'Email',
+    inputType: 'text',
+    placeholder: '请粘贴 DuckDuckGo 邮箱地址',
+    title: 'DuckDuckGo 临时邮箱地址',
+    hint: '从 DuckDuckGo 获取的临时邮箱，用于接收验证码',
+    resumeHint: 'Paste email above, then continue',
+    emptyMessage: 'Please paste DuckDuckGo email first!',
+  },
+  outlook: {
+    label: 'Mailbox',
+    inputType: 'password',
+    placeholder: '粘贴 Outlook 串：邮箱----密码----client_id----refresh_token',
+    title: 'Outlook 账号串（REST OAuth）',
+    hint: '直接使用 Outlook 邮箱注册，并优先通过 outlook.office.com REST API 轮询验证码。当前格式必须包含 email、password、client_id、refresh_token 四段。',
+    resumeHint: 'Paste Outlook account string above, then continue',
+    emptyMessage: 'Please paste the Outlook account string first!',
+  },
+};
 
 // ============================================================
 // Toast Notifications
@@ -93,9 +127,6 @@ async function restoreState() {
       displayLocalhostUrl.textContent = state.localhostUrl;
       displayLocalhostUrl.classList.add('has-value');
     }
-    if (state.email) {
-      inputEmail.value = state.email;
-    }
     if (state.vpsUrl) {
       inputVpsUrl.value = state.vpsUrl;
     } else if (inputVpsUrl.value) {
@@ -104,6 +135,10 @@ async function restoreState() {
     }
     if (state.mailProvider) {
       selectMailProvider.value = state.mailProvider;
+    }
+    updateMailFieldUI();
+    if (state.mailInput || state.email) {
+      inputEmail.value = state.mailInput || state.email;
     }
 
     if (state.stepStatuses) {
@@ -127,6 +162,41 @@ async function restoreState() {
   } catch (err) {
     console.error('Failed to restore state:', err);
   }
+}
+
+function getCurrentMailProvider() {
+  return selectMailProvider.value || '163';
+}
+
+function getMailUiConfig() {
+  return MAIL_UI_CONFIG[getCurrentMailProvider()] || MAIL_UI_CONFIG['163'];
+}
+
+function updateMailFieldUI() {
+  const config = getMailUiConfig();
+  mailInputLabel.textContent = config.label;
+  inputEmail.type = config.inputType || 'text';
+  inputEmail.placeholder = config.placeholder;
+  inputEmail.title = config.title;
+  mailInputHint.textContent = config.hint;
+  mailAutoHint.textContent = config.resumeHint;
+}
+
+async function persistMailInputFromForm(showValidationToast = true) {
+  const result = await chrome.runtime.sendMessage({
+    type: 'SAVE_EMAIL',
+    source: 'sidepanel',
+    payload: { email: inputEmail.value },
+  });
+
+  if (result?.error) {
+    if (showValidationToast) {
+      showToast(result.error, 'warn');
+    }
+    return false;
+  }
+
+  return true;
 }
 
 // ============================================================
@@ -253,6 +323,7 @@ function renderProxyState(state) {
   inputProxyHost.value = settings.host || '';
   inputProxyPort.value = settings.port || '';
   inputProxyUsername.value = settings.username || '';
+  inputProxyRemember.checked = Boolean(settings.rememberPassword);
   inputProxyPassword.value = '';
 
   const browserMode = runtime.browserMode || 'system';
@@ -266,7 +337,15 @@ function renderProxyState(state) {
 
   const detailParts = [];
   if (runtime.detail) detailParts.push(runtime.detail);
-  if (settings.hasPassword) detailParts.push('Proxy password cached for this browser session only');
+  if (settings.hasPersistentPassword) {
+    detailParts.push('Proxy password remembered on this device');
+  } else if (settings.hasPassword) {
+    detailParts.push('Proxy password cached for this browser session only');
+  }
+  if (runtime.activeSessionId) detailParts.push(`Session: ${runtime.activeSessionId}`);
+  if (runtime.activeProxyUsername) detailParts.push(`Auth user: ${runtime.activeProxyUsername}`);
+  if (runtime.lastPrepareAttempts > 1) detailParts.push(`Prepare retries: ${runtime.lastPrepareAttempts}`);
+  if (runtime.lastPrepareForcedReuse && runtime.publicIp) detailParts.push(`IP reused: ${runtime.publicIp}`);
   if (runtime.publicPlace) detailParts.push(`Place: ${runtime.publicPlace}`);
   if (runtime.ipSource) detailParts.push(`IP source: ${runtime.ipSource}`);
   if (runtime.responseTimeMs != null) detailParts.push(`${runtime.responseTimeMs} ms`);
@@ -296,22 +375,24 @@ function setProxyBusy(isBusy, activeButton = null, busyLabel = '') {
 document.querySelectorAll('.step-btn').forEach(btn => {
   btn.addEventListener('click', async () => {
     const step = Number(btn.dataset.step);
-    if (step === 3) {
-      // Email is optional now — Step 3 will auto-generate if not provided
-      const email = inputEmail.value.trim();
-      await chrome.runtime.sendMessage({
-        type: 'EXECUTE_STEP', source: 'sidepanel',
-        payload: { step, email: email || undefined },
-      });
-    } else {
-      await chrome.runtime.sendMessage({ type: 'EXECUTE_STEP', source: 'sidepanel', payload: { step } });
+    if (step === 3 || ((step === 4 || step === 7) && getCurrentMailProvider() === 'outlook')) {
+      const ok = await persistMailInputFromForm(Boolean(inputEmail.value.trim()));
+      if (!ok) return;
     }
+    await chrome.runtime.sendMessage({ type: 'EXECUTE_STEP', source: 'sidepanel', payload: { step } });
   });
 });
 
 // Auto Run
 btnAutoRun.addEventListener('click', async () => {
   const totalRuns = parseInt(inputRunCount.value) || 1;
+  const provider = getCurrentMailProvider();
+  const ok = await persistMailInputFromForm(Boolean(inputEmail.value.trim()));
+  if (!ok) return;
+  if (provider === 'outlook' && totalRuns > 1) {
+    showToast('Outlook mode currently supports one mailbox per auto run.', 'warn');
+    return;
+  }
   btnAutoRun.disabled = true;
   inputRunCount.disabled = true;
   btnAutoRun.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg> Running...';
@@ -319,13 +400,14 @@ btnAutoRun.addEventListener('click', async () => {
 });
 
 btnAutoContinue.addEventListener('click', async () => {
-  const email = inputEmail.value.trim();
-  if (!email) {
-    showToast('Please paste DuckDuckGo email first!', 'warn');
+  if (!inputEmail.value.trim()) {
+    showToast(getMailUiConfig().emptyMessage, 'warn');
     return;
   }
+  const ok = await persistMailInputFromForm(true);
+  if (!ok) return;
   autoContinueBar.style.display = 'none';
-  await chrome.runtime.sendMessage({ type: 'RESUME_AUTO_RUN', source: 'sidepanel', payload: { email } });
+  await chrome.runtime.sendMessage({ type: 'RESUME_AUTO_RUN', source: 'sidepanel', payload: {} });
 });
 
 // Failure intervention buttons
@@ -379,6 +461,7 @@ btnReset.addEventListener('click', async () => {
     displayLocalhostUrl.textContent = 'Waiting...';
     displayLocalhostUrl.classList.remove('has-value');
     inputEmail.value = '';
+    updateMailFieldUI();
     displayStatus.textContent = 'Ready';
     statusBar.className = 'status-bar';
     logArea.innerHTML = '';
@@ -400,10 +483,7 @@ btnClearLog.addEventListener('click', () => {
 
 // Save settings on change
 inputEmail.addEventListener('change', async () => {
-  const email = inputEmail.value.trim();
-  if (email) {
-    await chrome.runtime.sendMessage({ type: 'SAVE_EMAIL', source: 'sidepanel', payload: { email } });
-  }
+  await persistMailInputFromForm(Boolean(inputEmail.value.trim()));
 });
 
 inputVpsUrl.addEventListener('change', async () => {
@@ -414,6 +494,7 @@ inputVpsUrl.addEventListener('change', async () => {
 });
 
 selectMailProvider.addEventListener('change', async () => {
+  updateMailFieldUI();
   await chrome.runtime.sendMessage({
     type: 'SAVE_SETTING', source: 'sidepanel',
     payload: { mailProvider: selectMailProvider.value },
@@ -439,6 +520,7 @@ btnApplyProxy.addEventListener('click', async () => {
         host,
         port,
         username: inputProxyUsername.value.trim(),
+        rememberPassword: inputProxyRemember.checked,
         ...(password ? { password } : {}),
       },
     });
@@ -524,7 +606,9 @@ chrome.runtime.onMessage.addListener((message) => {
       displayOauthUrl.classList.remove('has-value');
       displayLocalhostUrl.textContent = 'Waiting...';
       displayLocalhostUrl.classList.remove('has-value');
-      inputEmail.value = '';
+      if (getCurrentMailProvider() !== 'outlook') {
+        inputEmail.value = '';
+      }
       displayStatus.textContent = 'Ready';
       statusBar.className = 'status-bar';
       logArea.innerHTML = '';
@@ -550,7 +634,9 @@ chrome.runtime.onMessage.addListener((message) => {
         displayLocalhostUrl.textContent = message.payload.localhostUrl;
         displayLocalhostUrl.classList.add('has-value');
       }
-      if (message.payload.email) {
+      if (message.payload.mailInput !== undefined) {
+        inputEmail.value = message.payload.mailInput;
+      } else if (message.payload.email && getCurrentMailProvider() !== 'outlook') {
         inputEmail.value = message.payload.email;
       }
       break;
