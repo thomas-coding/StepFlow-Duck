@@ -92,6 +92,56 @@
     </div>
   </section>
 
+  <section id="proxy-section">
+    <div class="proxy-header">
+      <span class="section-label">Proxy</span>
+      <span id="proxy-mode-badge" class="steps-progress">Browser Default</span>
+    </div>
+    <div class="data-card proxy-card">
+      <div class="data-row">
+        <span class="data-label">Type</span>
+        <select id="select-proxy-scheme" class="data-select">
+          <option value="http">HTTP / HTTPS</option>
+          <option value="socks5">SOCKS5</option>
+        </select>
+      </div>
+      <div class="data-row">
+        <span class="data-label">Host</span>
+        <input type="text" id="input-proxy-host" class="data-input" placeholder="geo.iproyal.com" title="代理主机名或 IP" />
+      </div>
+      <div class="data-row">
+        <span class="data-label">Port</span>
+        <input type="number" id="input-proxy-port" class="data-input" placeholder="12321" min="1" max="65535" title="代理端口" />
+      </div>
+      <div class="data-row">
+        <span class="data-label">User</span>
+        <input type="text" id="input-proxy-username" class="data-input" placeholder="可选" title="代理用户名" />
+      </div>
+      <div class="data-row">
+        <span class="data-label">Pass</span>
+        <input type="password" id="input-proxy-password" class="data-input" placeholder="可选" title="代理密码" />
+      </div>
+      <div class="proxy-actions">
+        <button id="btn-apply-proxy" class="btn btn-primary btn-sm" title="应用当前代理配置">Apply</button>
+        <button id="btn-clear-proxy" class="btn btn-outline btn-sm" title="清除扩展设置的代理覆盖">Browser Default</button>
+        <button id="btn-check-ip" class="btn btn-ghost btn-sm" title="检测当前公网 IP">Check IP</button>
+      </div>
+      <div class="data-row">
+        <span class="data-label">Status</span>
+        <span id="display-proxy-status" class="data-value truncate">Browser Default</span>
+      </div>
+      <div class="data-row">
+        <span class="data-label">IP</span>
+        <span id="display-public-ip" class="data-value mono truncate">Unknown</span>
+      </div>
+      <div class="data-row">
+        <span class="data-label">Loc</span>
+        <span id="display-public-loc" class="data-value mono truncate">Unknown</span>
+      </div>
+      <div id="display-proxy-detail" class="data-hint proxy-detail">localhost / 127.0.0.1 / [::1] 默认绕过代理</div>
+    </div>
+  </section>
+
   <section id="steps-section">
     <div class="steps-header">
       <span class="section-label">Workflow</span>

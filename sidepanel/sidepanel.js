@@ -28,8 +28,22 @@ const failureCountdown = document.getElementById('failure-countdown');
 const btnFailureRetry = document.getElementById('btn-failure-retry');
 const btnFailureSkip = document.getElementById('btn-failure-skip');
 const btnFailureStop = document.getElementById('btn-failure-stop');
+const selectProxyScheme = document.getElementById('select-proxy-scheme');
+const inputProxyHost = document.getElementById('input-proxy-host');
+const inputProxyPort = document.getElementById('input-proxy-port');
+const inputProxyUsername = document.getElementById('input-proxy-username');
+const inputProxyPassword = document.getElementById('input-proxy-password');
+const btnApplyProxy = document.getElementById('btn-apply-proxy');
+const btnClearProxy = document.getElementById('btn-clear-proxy');
+const btnCheckIp = document.getElementById('btn-check-ip');
+const proxyModeBadge = document.getElementById('proxy-mode-badge');
+const displayProxyStatus = document.getElementById('display-proxy-status');
+const displayPublicIp = document.getElementById('display-public-ip');
+const displayPublicLoc = document.getElementById('display-public-loc');
+const displayProxyDetail = document.getElementById('display-proxy-detail');
 
 let failureCountdownTimer = null;
+let proxyBusy = false;
 
 // ============================================================
 // Toast Notifications
@@ -106,6 +120,10 @@ async function restoreState() {
 
     updateStatusDisplay(state);
     updateProgressCounter();
+
+    const proxyState = await chrome.runtime.sendMessage({ type: 'GET_PROXY_STATE', source: 'sidepanel' });
+    if (proxyState?.error) throw new Error(proxyState.error);
+    renderProxyState(proxyState);
   } catch (err) {
     console.error('Failed to restore state:', err);
   }
@@ -223,6 +241,52 @@ function escapeHtml(text) {
   const div = document.createElement('div');
   div.textContent = text;
   return div.innerHTML;
+}
+
+function renderProxyState(state) {
+  if (!state) return;
+
+  const settings = state.settings || {};
+  const runtime = state.runtime || {};
+
+  selectProxyScheme.value = settings.scheme || 'http';
+  inputProxyHost.value = settings.host || '';
+  inputProxyPort.value = settings.port || '';
+  inputProxyUsername.value = settings.username || '';
+  inputProxyPassword.value = '';
+
+  const browserMode = runtime.browserMode || 'system';
+  const active = Boolean(runtime.active);
+  proxyModeBadge.textContent = active
+    ? 'Proxy On'
+    : (browserMode === 'system' ? 'Browser Default' : (runtime.statusText || 'No Override'));
+  displayProxyStatus.textContent = runtime.statusText || 'Browser Default';
+  displayPublicIp.textContent = runtime.publicIp || 'Unknown';
+  displayPublicLoc.textContent = runtime.publicLoc || 'Unknown';
+
+  const detailParts = [];
+  if (runtime.detail) detailParts.push(runtime.detail);
+  if (settings.hasPassword) detailParts.push('Proxy password cached for this browser session only');
+  if (runtime.publicPlace) detailParts.push(`Place: ${runtime.publicPlace}`);
+  if (runtime.ipSource) detailParts.push(`IP source: ${runtime.ipSource}`);
+  if (runtime.responseTimeMs != null) detailParts.push(`${runtime.responseTimeMs} ms`);
+  if (runtime.lastError) detailParts.push(`Last error: ${runtime.lastError}`);
+
+  displayProxyDetail.textContent = detailParts.join(' • ') || 'localhost / 127.0.0.1 / [::1] 默认绕过代理';
+  displayProxyDetail.title = displayProxyDetail.textContent;
+}
+
+function setProxyBusy(isBusy, activeButton = null, busyLabel = '') {
+  proxyBusy = isBusy;
+  [btnApplyProxy, btnClearProxy, btnCheckIp].forEach(btn => {
+    btn.disabled = isBusy;
+    if (!btn.dataset.defaultLabel) {
+      btn.dataset.defaultLabel = btn.textContent;
+    }
+    btn.textContent = (!isBusy || btn !== activeButton)
+      ? btn.dataset.defaultLabel
+      : busyLabel;
+  });
 }
 
 // ============================================================
@@ -356,6 +420,68 @@ selectMailProvider.addEventListener('change', async () => {
   });
 });
 
+btnApplyProxy.addEventListener('click', async () => {
+  const host = inputProxyHost.value.trim();
+  const port = inputProxyPort.value.trim();
+  if (!host || !port) {
+    showToast('Proxy host and port are required.', 'warn');
+    return;
+  }
+
+  setProxyBusy(true, btnApplyProxy, 'Applying...');
+  try {
+    const password = inputProxyPassword.value;
+    const result = await chrome.runtime.sendMessage({
+      type: 'APPLY_PROXY',
+      source: 'sidepanel',
+      payload: {
+        scheme: selectProxyScheme.value,
+        host,
+        port,
+        username: inputProxyUsername.value.trim(),
+        ...(password ? { password } : {}),
+      },
+    });
+    if (result?.error) throw new Error(result.error);
+    renderProxyState(result?.state);
+    showToast('Proxy applied', 'success', 2000);
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    setProxyBusy(false);
+  }
+});
+
+btnClearProxy.addEventListener('click', async () => {
+  setProxyBusy(true, btnClearProxy, 'Switching...');
+  try {
+    const result = await chrome.runtime.sendMessage({ type: 'CLEAR_PROXY', source: 'sidepanel' });
+    if (result?.error) throw new Error(result.error);
+    renderProxyState(result?.state);
+    showToast('Proxy override cleared', 'info', 2000);
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    setProxyBusy(false);
+  }
+});
+
+btnCheckIp.addEventListener('click', async () => {
+  setProxyBusy(true, btnCheckIp, 'Checking...');
+  try {
+    const result = await chrome.runtime.sendMessage({ type: 'CHECK_PUBLIC_IP', source: 'sidepanel' });
+    if (result?.error) throw new Error(result.error);
+    renderProxyState(result?.state);
+    if (result?.probe?.ip) {
+      showToast(`Public IP: ${result.probe.ip}`, 'info', 2500);
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    setProxyBusy(false);
+  }
+});
+
 // ============================================================
 // Listen for Background broadcasts
 // ============================================================
@@ -458,6 +584,13 @@ chrome.runtime.onMessage.addListener((message) => {
       }
       break;
     }
+
+    case 'PROXY_STATE_UPDATED':
+      renderProxyState(message.payload);
+      if (proxyBusy) {
+        setProxyBusy(false);
+      }
+      break;
   }
 });
 
@@ -622,6 +755,9 @@ btnClearAccounts.addEventListener('click', async () => {
 // ============================================================
 
 initTheme();
+[btnApplyProxy, btnClearProxy, btnCheckIp].forEach(btn => {
+  btn.dataset.defaultLabel = btn.textContent;
+});
 restoreState().then(() => {
   updateButtonStates();
 });

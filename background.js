@@ -28,6 +28,32 @@ const DEFAULT_STATE = {
   mailProvider: '163', // 'qq' or '163'
 };
 
+const PROXY_SETTINGS_KEY = 'proxySettings';
+const PROXY_RUNTIME_KEY = 'proxyRuntime';
+const PROXY_AUTH_SESSION_KEY = 'proxyAuthSession';
+const DEFAULT_PROXY_BYPASS_LIST = ['<local>', 'localhost', '127.0.0.1', '[::1]'];
+const DEFAULT_PROXY_SETTINGS = {
+  enabled: false,
+  scheme: 'http',
+  host: '',
+  port: '',
+  username: '',
+  bypassList: DEFAULT_PROXY_BYPASS_LIST.join(', '),
+};
+const DEFAULT_PROXY_RUNTIME = {
+  active: false,
+  statusText: 'Browser Default',
+  detail: 'Extension proxy override disabled. Browser follows its default network settings.',
+  publicIp: 'Unknown',
+  publicLoc: '',
+  publicPlace: '',
+  ipSource: '',
+  responseTimeMs: null,
+  updatedAt: null,
+  lastError: '',
+};
+const proxyAuthAttempts = new Map();
+
 async function getState() {
   const state = await chrome.storage.session.get(null);
   return { ...DEFAULT_STATE, ...state };
@@ -87,6 +113,528 @@ async function deleteAccount(index) {
 
 async function clearAccounts() {
   await chrome.storage.local.set({ accounts: [] });
+}
+
+// ============================================================
+// Proxy Settings (chrome.proxy + proxy auth)
+// ============================================================
+
+function normalizeProxyHost(host) {
+  return String(host || '').trim();
+}
+
+function normalizeProxyPort(port) {
+  const raw = String(port || '').trim();
+  if (!raw) return null;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1 || value > 65535) {
+    throw new Error('Proxy port must be an integer between 1 and 65535.');
+  }
+  return value;
+}
+
+function normalizeProxyScheme(scheme) {
+  return scheme === 'socks5' ? 'socks5' : 'http';
+}
+
+function normalizeBypassList(rawList) {
+  const values = String(rawList || '')
+    .split(/[\n,]/)
+    .map(item => item.trim())
+    .filter(Boolean);
+  return [...new Set([...DEFAULT_PROXY_BYPASS_LIST, ...values])];
+}
+
+async function getStoredProxySettings() {
+  const data = await chrome.storage.local.get(PROXY_SETTINGS_KEY);
+  return { ...DEFAULT_PROXY_SETTINGS, ...(data[PROXY_SETTINGS_KEY] || {}) };
+}
+
+async function saveStoredProxySettings(updates) {
+  const current = await getStoredProxySettings();
+  const next = {
+    ...current,
+    ...updates,
+    scheme: normalizeProxyScheme(updates.scheme !== undefined ? updates.scheme : current.scheme),
+    host: normalizeProxyHost(updates.host !== undefined ? updates.host : current.host),
+    port: String(updates.port !== undefined ? updates.port : current.port || '').trim(),
+    username: String(updates.username !== undefined ? updates.username : current.username || ''),
+    bypassList: String(updates.bypassList !== undefined ? updates.bypassList : current.bypassList || DEFAULT_PROXY_SETTINGS.bypassList),
+  };
+  await chrome.storage.local.set({ [PROXY_SETTINGS_KEY]: next });
+  return next;
+}
+
+async function getProxySessionAuth() {
+  const data = await chrome.storage.session.get(PROXY_AUTH_SESSION_KEY);
+  return data[PROXY_AUTH_SESSION_KEY] || null;
+}
+
+async function saveProxySessionAuth(settings, password) {
+  const secret = String(password || '');
+  if (!secret) {
+    await chrome.storage.session.remove(PROXY_AUTH_SESSION_KEY);
+    return null;
+  }
+
+  const snapshot = {
+    scheme: normalizeProxyScheme(settings.scheme),
+    host: normalizeProxyHost(settings.host),
+    port: String(settings.port || '').trim(),
+    username: String(settings.username || ''),
+    password: secret,
+  };
+  await chrome.storage.session.set({ [PROXY_AUTH_SESSION_KEY]: snapshot });
+  return snapshot;
+}
+
+function hasMatchingProxySessionAuth(settings, auth) {
+  if (!auth || !auth.password) return false;
+  return normalizeProxyScheme(auth.scheme) === normalizeProxyScheme(settings.scheme)
+    && normalizeProxyHost(auth.host) === normalizeProxyHost(settings.host)
+    && String(auth.port || '').trim() === String(settings.port || '').trim()
+    && String(auth.username || '') === String(settings.username || '');
+}
+
+async function getProxyRuntime() {
+  const data = await chrome.storage.local.get(PROXY_RUNTIME_KEY);
+  return { ...DEFAULT_PROXY_RUNTIME, ...(data[PROXY_RUNTIME_KEY] || {}) };
+}
+
+async function saveProxyRuntime(updates) {
+  const current = await getProxyRuntime();
+  const next = { ...current, ...updates };
+  await chrome.storage.local.set({ [PROXY_RUNTIME_KEY]: next });
+  return next;
+}
+
+function describeBrowserProxyMode(browserMode, proxy) {
+  switch (browserMode) {
+    case 'fixed_servers': {
+      const scheme = normalizeProxyScheme(proxy?.scheme || 'http').toUpperCase();
+      const host = normalizeProxyHost(proxy?.host);
+      const port = proxy?.port ? `:${proxy.port}` : '';
+      return {
+        active: true,
+        statusText: `${scheme} ${host}${port}`.trim(),
+        detail: `Manual proxy override active. Localhost bypassed: ${DEFAULT_PROXY_BYPASS_LIST.join(', ')}`,
+      };
+    }
+    case 'direct':
+      return {
+        active: false,
+        statusText: 'Direct',
+        detail: 'Browser is explicitly using direct connections with no proxy.',
+      };
+    case 'auto_detect':
+      return {
+        active: false,
+        statusText: 'Auto Detect',
+        detail: 'Browser is auto-detecting proxy settings.',
+      };
+    case 'pac_script':
+      return {
+        active: false,
+        statusText: 'PAC Script',
+        detail: 'Browser is using a PAC script for proxy resolution.',
+      };
+    case 'system':
+    default:
+      return {
+        active: false,
+        statusText: 'Browser Default',
+        detail: 'Extension proxy override disabled. Browser follows its default network settings.',
+      };
+  }
+}
+
+function buildChromeProxyConfig(settings) {
+  const host = normalizeProxyHost(settings.host);
+  const port = normalizeProxyPort(settings.port);
+  if (!host) {
+    throw new Error('Proxy host is required.');
+  }
+  if (!port) {
+    throw new Error('Proxy port is required.');
+  }
+
+  return {
+    mode: 'fixed_servers',
+    rules: {
+      singleProxy: {
+        scheme: normalizeProxyScheme(settings.scheme),
+        host,
+        port,
+      },
+      bypassList: normalizeBypassList(settings.bypassList),
+    },
+  };
+}
+
+function getChromeProxyConfig() {
+  return new Promise((resolve) => {
+    chrome.proxy.settings.get({}, resolve);
+  });
+}
+
+function setChromeProxyConfig(value) {
+  return new Promise((resolve, reject) => {
+    chrome.proxy.settings.set({ value, scope: 'regular' }, () => {
+      const err = chrome.runtime.lastError;
+      if (err) {
+        reject(new Error(err.message));
+      } else {
+        resolve();
+      }
+    });
+  });
+}
+
+function clearChromeProxyConfig() {
+  return new Promise((resolve, reject) => {
+    chrome.proxy.settings.clear({ scope: 'regular' }, () => {
+      const err = chrome.runtime.lastError;
+      if (err) {
+        reject(new Error(err.message));
+      } else {
+        resolve();
+      }
+    });
+  });
+}
+
+async function buildProxyState() {
+  const [settings, runtime, proxyConfig, sessionAuth] = await Promise.all([
+    getStoredProxySettings(),
+    getProxyRuntime(),
+    getChromeProxyConfig(),
+    getProxySessionAuth(),
+  ]);
+
+  const browserMode = proxyConfig?.value?.mode || 'system';
+  const actualProxy = proxyConfig?.value?.rules?.singleProxy || null;
+  const modeInfo = describeBrowserProxyMode(browserMode, actualProxy);
+  const authConfigured = settings.enabled && hasMatchingProxySessionAuth(settings, sessionAuth);
+
+  return {
+    settings: {
+      ...settings,
+      hasPassword: authConfigured,
+    },
+    runtime: {
+      ...runtime,
+      active: modeInfo.active,
+      statusText: modeInfo.statusText,
+      detail: modeInfo.detail,
+      browserMode,
+      levelOfControl: proxyConfig?.levelOfControl || 'unknown',
+    },
+  };
+}
+
+async function broadcastProxyState() {
+  const state = await buildProxyState();
+  chrome.runtime.sendMessage({
+    type: 'PROXY_STATE_UPDATED',
+    payload: state,
+  }).catch(() => {});
+  return state;
+}
+
+async function applyProxySettings(updates = {}, options = {}) {
+  const persist = options.persist !== false;
+  const logChange = options.log !== false;
+  const current = await getStoredProxySettings();
+  const currentSessionAuth = await getProxySessionAuth();
+  const passwordProvided = Object.prototype.hasOwnProperty.call(updates, 'password');
+  const next = {
+    ...current,
+    ...updates,
+    enabled: true,
+    scheme: normalizeProxyScheme(updates.scheme !== undefined ? updates.scheme : current.scheme),
+    host: normalizeProxyHost(updates.host !== undefined ? updates.host : current.host),
+    port: String(updates.port !== undefined ? updates.port : current.port || '').trim(),
+    username: String(updates.username !== undefined ? updates.username : current.username || ''),
+    bypassList: String(updates.bypassList !== undefined ? updates.bypassList : current.bypassList || DEFAULT_PROXY_SETTINGS.bypassList),
+  };
+
+  await setChromeProxyConfig(buildChromeProxyConfig(next));
+
+  if (persist) {
+    await saveStoredProxySettings(next);
+  }
+
+  if (passwordProvided) {
+    await saveProxySessionAuth(next, updates.password);
+  } else if (!hasMatchingProxySessionAuth(next, currentSessionAuth)) {
+    await saveProxySessionAuth(next, '');
+  }
+
+  await saveProxyRuntime({
+    active: true,
+    statusText: `${next.scheme.toUpperCase()} ${next.host}:${next.port}`,
+    detail: `Manual proxy active. Localhost bypassed: ${DEFAULT_PROXY_BYPASS_LIST.join(', ')}`,
+    updatedAt: Date.now(),
+    lastError: '',
+  });
+
+  if (logChange) {
+    await addLog(`Proxy enabled: ${next.scheme.toUpperCase()} ${next.host}:${next.port}`, 'info');
+  }
+
+  return broadcastProxyState();
+}
+
+async function disableProxyOverride(options = {}) {
+  const persist = options.persist !== false;
+  const logChange = options.log !== false;
+  const current = await getStoredProxySettings();
+
+  await clearChromeProxyConfig();
+
+  if (persist) {
+    await chrome.storage.local.set({
+      [PROXY_SETTINGS_KEY]: {
+        ...current,
+        enabled: false,
+      },
+    });
+  }
+
+  await saveProxyRuntime({
+    active: false,
+    statusText: 'Browser Default',
+    detail: 'Extension proxy override cleared. Browser follows its default network settings.',
+    publicIp: 'Unknown',
+    publicLoc: '',
+    publicPlace: '',
+    ipSource: '',
+    responseTimeMs: null,
+    updatedAt: Date.now(),
+    lastError: '',
+  });
+
+  if (logChange) {
+    await addLog('Proxy override cleared', 'info');
+  }
+
+  return broadcastProxyState();
+}
+
+async function fetchWithTimeout(url, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseCloudflareTrace(text) {
+  const result = {};
+  for (const line of String(text || '').split('\n')) {
+    const idx = line.indexOf('=');
+    if (idx <= 0) continue;
+    const key = line.slice(0, idx).trim();
+    const value = line.slice(idx + 1).trim();
+    if (key) result[key] = value;
+  }
+  return result;
+}
+
+async function probePublicIp(timeoutMs = 8000) {
+  const probes = [
+    {
+      name: 'cloudflare_trace',
+      url: 'https://cloudflare.com/cdn-cgi/trace',
+      parse: async (response) => {
+        const data = parseCloudflareTrace(await response.text());
+        return {
+          ip: String(data.ip || '').trim(),
+          loc: String(data.loc || '').trim(),
+          place: '',
+        };
+      },
+    },
+    {
+      name: 'ipify',
+      url: 'https://api.ipify.org?format=json',
+      parse: async (response) => ({ ip: (await response.json()).ip, loc: '', place: '' }),
+    },
+    {
+      name: 'ipify64',
+      url: 'https://api64.ipify.org?format=json',
+      parse: async (response) => ({ ip: (await response.json()).ip, loc: '', place: '' }),
+    },
+    {
+      name: 'icanhazip',
+      url: 'https://ipv4.icanhazip.com',
+      parse: async (response) => ({ ip: (await response.text()).trim(), loc: '', place: '' }),
+    },
+  ];
+  const failures = [];
+
+  for (const probe of probes) {
+    const startedAt = Date.now();
+    try {
+      const response = await fetchWithTimeout(probe.url, timeoutMs);
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const parsed = await probe.parse(response);
+      const ip = String(parsed?.ip || '').trim();
+      const loc = String(parsed?.loc || '').trim();
+      const place = String(parsed?.place || '').trim();
+      if (!ip) {
+        throw new Error('empty response');
+      }
+      const result = {
+        ip,
+        loc,
+        place,
+        source: probe.name,
+        responseTimeMs: Date.now() - startedAt,
+        checkedAt: Date.now(),
+      };
+      await saveProxyRuntime({
+        publicIp: result.ip,
+        publicLoc: result.loc,
+        publicPlace: result.place,
+        ipSource: result.source,
+        responseTimeMs: result.responseTimeMs,
+        updatedAt: result.checkedAt,
+        lastError: '',
+      });
+      const locationText = result.loc || result.place;
+      await addLog(
+        `Public IP probe: ${result.ip}${locationText ? ` (${locationText})` : ''} via ${probe.name} (${result.responseTimeMs}ms)`,
+        'info'
+      );
+      await broadcastProxyState();
+      return result;
+    } catch (err) {
+      const message = err.name === 'AbortError'
+        ? `timeout after ${timeoutMs}ms`
+        : err.message;
+      failures.push(`${probe.name}: ${message}`);
+    }
+  }
+
+  const message = `Public IP probe failed (${failures.join('; ')})`;
+  await saveProxyRuntime({
+    publicIp: 'Unknown',
+    publicLoc: '',
+    publicPlace: '',
+    ipSource: '',
+    responseTimeMs: null,
+    updatedAt: Date.now(),
+    lastError: message,
+  });
+  await addLog(message, 'warn');
+  await broadcastProxyState();
+  throw new Error(message);
+}
+
+async function initializeProxyOverride() {
+  const settings = await getStoredProxySettings();
+  if (!settings.enabled || !settings.host || !settings.port) {
+    return;
+  }
+
+  try {
+    await applyProxySettings(settings, { persist: false, log: false });
+  } catch (err) {
+    await saveProxyRuntime({
+      active: false,
+      statusText: 'Proxy error',
+      detail: 'Saved proxy settings could not be restored automatically.',
+      updatedAt: Date.now(),
+      lastError: err.message,
+    });
+    await broadcastProxyState();
+  }
+}
+
+chrome.webRequest.onAuthRequired.addListener(
+  (details, callback) => {
+    (async () => {
+      try {
+        if (!details.isProxy) {
+          callback({});
+          return;
+        }
+
+        const settings = await getStoredProxySettings();
+        const sessionAuth = await getProxySessionAuth();
+        if (!settings.enabled || !settings.username || !hasMatchingProxySessionAuth(settings, sessionAuth)) {
+          callback({});
+          return;
+        }
+
+        const expectedHost = normalizeProxyHost(settings.host);
+        const expectedPort = normalizeProxyPort(settings.port);
+        const challengerHost = normalizeProxyHost(details.challenger?.host);
+        const challengerPort = details.challenger?.port ? normalizeProxyPort(details.challenger.port) : null;
+
+        if (expectedHost && challengerHost && expectedHost !== challengerHost) {
+          callback({});
+          return;
+        }
+        if (expectedPort && challengerPort && expectedPort !== challengerPort) {
+          callback({});
+          return;
+        }
+
+        const attempts = proxyAuthAttempts.get(details.requestId) || 0;
+        if (attempts >= 1) {
+          callback({});
+          return;
+        }
+
+        proxyAuthAttempts.set(details.requestId, attempts + 1);
+        callback({
+          authCredentials: {
+            username: settings.username,
+            password: sessionAuth.password,
+          },
+        });
+      } catch (err) {
+        saveProxyRuntime({
+          updatedAt: Date.now(),
+          lastError: `Proxy auth handler error: ${err.message}`,
+        }).catch(() => {});
+        callback({});
+      }
+    })();
+  },
+  { urls: ['<all_urls>'] },
+  ['asyncBlocking']
+);
+
+chrome.webRequest.onCompleted.addListener(
+  ({ requestId }) => proxyAuthAttempts.delete(requestId),
+  { urls: ['<all_urls>'] }
+);
+
+chrome.webRequest.onErrorOccurred.addListener(
+  ({ requestId }) => proxyAuthAttempts.delete(requestId),
+  { urls: ['<all_urls>'] }
+);
+
+if (chrome.proxy?.onProxyError) {
+  chrome.proxy.onProxyError.addListener((details) => {
+    const message = [details.error, details.details].filter(Boolean).join(': ') || 'Unknown proxy error';
+    saveProxyRuntime({
+      updatedAt: Date.now(),
+      lastError: message,
+    }).catch(() => {});
+    addLog(`Proxy error: ${message}`, 'warn').catch(() => {});
+    broadcastProxyState().catch(() => {});
+  });
 }
 
 /**
@@ -544,6 +1092,26 @@ async function handleMessage(message, sender) {
     case 'SAVE_EMAIL': {
       await setState({ email: message.payload.email });
       return { ok: true };
+    }
+
+    case 'GET_PROXY_STATE': {
+      return await buildProxyState();
+    }
+
+    case 'APPLY_PROXY': {
+      const state = await applyProxySettings(message.payload || {});
+      return { ok: true, state };
+    }
+
+    case 'CLEAR_PROXY': {
+      const state = await disableProxyOverride();
+      return { ok: true, state };
+    }
+
+    case 'CHECK_PUBLIC_IP': {
+      const probe = await probePublicIp();
+      const state = await buildProxyState();
+      return { ok: true, probe, state };
     }
 
     case 'GET_ACCOUNTS': {
@@ -1427,5 +1995,9 @@ async function executeStep9(state) {
 // ============================================================
 // Open Side Panel on extension icon click
 // ============================================================
+
+initializeProxyOverride().catch(err => {
+  console.error(LOG_PREFIX, 'Failed to initialize proxy override:', err);
+});
 
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });

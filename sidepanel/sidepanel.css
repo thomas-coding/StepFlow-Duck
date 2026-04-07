@@ -404,6 +404,34 @@ header {
 }
 
 /* ============================================================
+   Proxy Section
+   ============================================================ */
+
+#proxy-section { margin-bottom: 14px; }
+
+.proxy-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.proxy-card {
+  gap: 10px;
+}
+
+.proxy-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.proxy-detail {
+  margin-top: -2px;
+}
+
+/* ============================================================
    Steps Section
    ============================================================ */
 

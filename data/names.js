@@ -1,16 +1,19 @@
-// data/names.js — English name lists for random generation
+// data/names.js — Common US name lists for random generation
 
+// Mixed-gender given names commonly seen in the US.
+// We intentionally keep a single pool and pick uniformly at random.
 const FIRST_NAMES = [
-  'James', 'John', 'Robert', 'Michael', 'William', 'David', 'Richard', 'Joseph', 'Thomas', 'Christopher',
-  'Mary', 'Patricia', 'Jennifer', 'Linda', 'Barbara', 'Elizabeth', 'Susan', 'Jessica', 'Sarah', 'Karen',
-  'Daniel', 'Matthew', 'Anthony', 'Mark', 'Donald', 'Steven', 'Andrew', 'Paul', 'Joshua', 'Kenneth',
   'Emma', 'Olivia', 'Ava', 'Isabella', 'Sophia', 'Mia', 'Charlotte', 'Amelia', 'Harper', 'Evelyn',
+  'Emily', 'Abigail', 'Ella', 'Avery', 'Scarlett', 'Grace', 'Chloe', 'Lily', 'Aria', 'Madison',
+  'James', 'Noah', 'Liam', 'Mason', 'Jacob', 'William', 'Ethan', 'Michael', 'Alexander', 'Daniel',
+  'Matthew', 'Joseph', 'Samuel', 'David', 'Benjamin', 'Logan', 'Jackson', 'Henry', 'Sebastian', 'Jack',
 ];
 
 const LAST_NAMES = [
   'Smith', 'Johnson', 'Williams', 'Brown', 'Jones', 'Garcia', 'Miller', 'Davis', 'Rodriguez', 'Martinez',
   'Hernandez', 'Lopez', 'Gonzalez', 'Wilson', 'Anderson', 'Thomas', 'Taylor', 'Moore', 'Jackson', 'Martin',
   'Lee', 'Perez', 'Thompson', 'White', 'Harris', 'Sanchez', 'Clark', 'Ramirez', 'Lewis', 'Robinson',
+  'Walker', 'Young', 'Allen', 'King', 'Wright', 'Scott', 'Green', 'Baker', 'Adams', 'Nelson',
 ];
 
 /**
